@@ -31,6 +31,7 @@ from ..permissions.types import (
     kind_status,
     result_kind,
 )
+from ..sandbox import jobs as sandbox_jobs
 from ..session.store import SessionStore
 from ..skills.budget import bind_skill_load_budget, new_skill_load_budget
 from ..tools import (
@@ -446,6 +447,41 @@ def _audit_oversized_tool_results(messages: list[dict[str, Any]]) -> int:
     return oversized
 
 
+#: 完成事件里最多列几条。模型只可能在下一两轮处理它们，列多了是噪声。
+_JOB_EVENT_LIMIT = 5
+#: 单条事件里命令的最大展示长度。完整命令在 `shell_job(list)` 里，这里只要够认。
+_JOB_CMD_CHARS = 80
+
+
+def _render_job_events(completed: list[Any]) -> str:
+    """把"后台任务已完成"渲染成一条 system 消息。
+
+    三条取舍：
+    1. **不塞日志正文**。一次完成通知就把几天前的构建日志灌进上下文，等于
+       用一个新的膨胀源换掉旧的轮询；
+    2. **明确"不要重跑"**。模型看到失败的第一反应是重新执行同一条命令，
+       而 Job 的存在就是为了让它先看日志；
+    3. **只给 jobId 与路径**。知道去哪查，比把内容全搬过来更有用。
+    """
+    lines = [f"后台任务已完成（共 {len(completed)} 个，无需再轮询）："]
+    for job in completed[:_JOB_EVENT_LIMIT]:
+        command = (job.cmd or "").replace("\n", " ")
+        if len(command) > _JOB_CMD_CHARS:
+            command = command[:_JOB_CMD_CHARS] + "…"
+        exit_code = "?" if job.exit_code is None else str(job.exit_code)
+        seconds = "?" if job.duration_ms is None else f"{job.duration_ms / 1000:.1f}s"
+        lines.append(
+            f"- {job.job_id} {job.status} exit={exit_code} {seconds} · {command}"
+        )
+    if len(completed) > _JOB_EVENT_LIMIT:
+        lines.append(f"- 其余 {len(completed) - _JOB_EVENT_LIMIT} 个见 shell_job(action='list')")
+    lines.append(
+        "下一步：用 shell_job(action='logs', jobId=...) 读日志再决定，"
+        "**不要重复执行原命令**。"
+    )
+    return "\n".join(lines)
+
+
 def _record_materialize(step: Any, materialized: Materialized) -> None:
     """把定型指标挂到 tool step 上：三个数就能回答「削了多少、怎么削的」。
 
@@ -537,6 +573,55 @@ def _current_plan_block(
         current.items,
         header=PLAN_BLOCK_HEADER,
         note="（压缩时刻的计划快照；最新进度以最近一次 plan_update 的结果为准）",
+    )
+
+
+# 计划的「节律」参数。两个数各有明确职责，不是随手取的：
+#   PLAN_HEARTBEAT_ROUNDS：连续几轮没碰过计划才提醒。太小会把每轮都变成提醒
+#     （噪声 + token），太大等于没有提醒——后者正是「计划停在第一步」的真实成因。
+#   PLAN_NUDGE_LIMIT：单 run 提醒次数上限（心跳与收尾闸门共用）。超过这个数，
+#     说明模型不打算遵守，继续提醒只会烧 token；剩下的交给 UI 如实显示。
+#     心跳最多用掉 LIMIT-1 次：**最后一份预算留给收尾闸门**——心跳没叫醒它还能
+#     靠收尾兜一次，而收尾那一关才是用户直接看到「卡在第一步」的地方。
+PLAN_HEARTBEAT_ROUNDS = 4
+PLAN_NUDGE_LIMIT = 4
+
+
+def plan_heartbeat_nudge(plan) -> str:
+    """「你已经几轮没更新计划了」的提醒文案（没有未完成项时返回空串）。
+
+    为什么要在循环里提醒，而不是在系统提示里多写一句「请及时更新」：
+        系统提示是**静态**的，它无法在「模型已经连续跑了 6 轮工具、计划还停在
+        第一项」这个具体时刻说话。计划之所以必须由工具维护，就是要能在对的
+        时刻被结构化地提起；没有提醒点，工具就退化成「开头调一次」。
+    """
+    if plan is None or not plan.unfinished():
+        return ""
+    return (
+        "【计划检查】你已经连续几轮没有更新计划了，当前状态：\n"
+        f"{render_plan_block(plan.items, header=PLAN_BLOCK_HEADER)}\n"
+        "如果上一步已经做完，请立刻用 plan_update 把该项标 done（带 evidence）、"
+        "把下一步标 in_progress；卡住了就标 blocked 并说明原因。"
+        "不要等到最后一次性打勾——用户就是靠这个列表看进度的。"
+    )
+
+
+def plan_completion_nudge(plan) -> str:
+    """收尾前的计划检查：还有未完成项就不允许静默结束（没有时返回空串）。
+
+    这条闸门解决的是最常见的一种「假收尾」：模型觉得活干完了，直接开始总结，
+    计划里剩下一串 in_progress / pending。用户在界面上看到的就是「一直卡在第一步」，
+    直到最后一条消息才「全部完成」。收尾不是模型单方面的声明，它必须同时
+    对计划表给出交代（打勾要有证据，做不成要给 blocked）。
+    """
+    if plan is None or not plan.unfinished():
+        return ""
+    return (
+        "【计划检查】你想结束这一轮，但计划里还有未完成的项：\n"
+        f"{render_plan_block(plan.items, header=PLAN_BLOCK_HEADER)}\n"
+        "不要留下 in_progress / pending 就直接收尾：确实做完的用 plan_update 标 done"
+        "（给出改动的路径 / 命令退出码 / 成功执行过的工具名），确实做不成的标 blocked"
+        " 并说明原因；要继续做就继续调用工具。"
     )
 
 
@@ -1203,6 +1288,14 @@ async def chat(
     # 它的唯一消费者是「创建定时任务时记录权限快照」——裁决本身走显式参数。
     bind_level(permission_level)
     end_reason = "completed"  # 终止原因（仅诊断；恢复依据是 task_status，与它解耦）
+    #: 已注入的后台任务完成事件数。放在循环之前：`_run_meta()` 在异常路径上也可能
+    #: 被调用，晚了会变成 NameError（用"少一个指标"换"崩一次"不值得）。
+    notified_jobs = 0
+    #: 计划提醒次数（心跳 + 收尾闸门共用一份预算）与「距上次计划变化的轮数」。
+    #: 同样必须在循环前初始化：`_run_meta()` 的异常路径也会读它们。
+    plan_nudges = 0
+    plan_seen_revision = -1
+    rounds_since_plan = 0
     if tracer is None:
         tracer = new_tracer(
             None,
@@ -1306,7 +1399,15 @@ async def chat(
         单独 step 只能在循环结束时补一条，而补的那条如果中途异常就永久缺失；
         挂在 completion 这条必然执行的步骤上，才能保证"要么有数，要么没跑完"。
         """
-        return {**_plan_meta(), **skill_budget.snapshot()}
+        meta = {**_plan_meta(), **skill_budget.snapshot()}
+        # 完成事件注入次数：有它才能判断"用 wait 替代 sleep 轮询"是否真的生效，
+        # 而不是只看 sleep 次数下降了却不知道模型改用了什么。
+        if notified_jobs:
+            meta["job_events_notified"] = notified_jobs
+        # 计划提醒次数：>0 说明「计划停滞」真的发生过；等于上限说明模型始终没收敛。
+        if plan_nudges:
+            meta["plan_nudges"] = plan_nudges
+        return meta
 
     # 收尾时保留"最后一轮"的文本/推理（循环前初始化，避免预算首轮 break 时未定义）
     content_parts: list[str] = []
@@ -1319,6 +1420,23 @@ async def chat(
     for _round in range(MAX_TOOL_ROUNDS):
         # C1 历史不可变审计：裁剪已在结果诞生时完成，这里只读、不改写历史。
         oversized = _audit_oversized_tool_results(messages)
+        # C1.5 后台任务完成通知：上一轮（甚至上一个 run）启动的 Job 到期了，
+        # 在这里"顺便告诉"模型，替代 `sleep 3; cat ...` 式的主动轮询。
+        #
+        # 为什么是 `drain`（消费即清空）而不是反复查询：同一条完成事件只该出现
+        # 一次。反复注入会让模型以为任务又完成了一遍，进而重复处理。
+        #
+        # 用 system 而不是 user：它不是用户说的话，混进 user 消息会污染
+        # "当前用户消息 = messages[-1]" 的语义（该约定用于首轮构造与审批恢复）。
+        completed_jobs = sandbox_jobs.drain_completed((user_id, session_id))
+        if completed_jobs:
+            messages.append(
+                {"role": "system", "content": _render_job_events(completed_jobs)}
+            )
+            notified_jobs += len(completed_jobs)
+            logger.info(
+                "job_completion_injected round=%d count=%d", _round, len(completed_jobs)
+            )
         # C2 token 预算：接近模型上下文窗口上限时，先做一次**显式压缩**，
         # 压完仍超才收尾。历史增长的正确处理方式是「整段替换成摘要」，
         # 不是「逐轮把旧消息削短」——后者每轮都破坏前缀缓存，还篡改了
@@ -1359,6 +1477,37 @@ async def chat(
                     inline_compacts,
                 )
                 break
+        # C3 计划心跳：连续多轮没碰计划就在**末尾**追加一条提醒。
+        #
+        # 为什么追加而不是每轮常驻：常驻计划消息会让每轮的请求前缀都不同，
+        # 缓存直接归零；追加只在需要时多一小段尾巴，不影响已有前缀。
+        # 为什么不在开头改 system：同一个缓存理由（见 render_plan_block 的注释）。
+        if plans is not None:
+            current_plan = plans.current(user_id, session_id)
+            if current_plan is None:
+                rounds_since_plan = 0
+            elif current_plan.revision != plan_seen_revision:
+                plan_seen_revision = current_plan.revision
+                rounds_since_plan = 0
+            else:
+                rounds_since_plan += 1
+            if (
+                current_plan is not None
+                and rounds_since_plan >= PLAN_HEARTBEAT_ROUNDS
+                and plan_nudges < PLAN_NUDGE_LIMIT - 1
+            ):
+                nudge = plan_heartbeat_nudge(current_plan)
+                if nudge:
+                    messages.append({"role": "system", "content": nudge})
+                    plan_nudges += 1
+                    rounds_since_plan = 0
+                    logger.info(
+                        "plan_heartbeat_injected request_id=%s round=%d revision=%d nudges=%d",
+                        request_id,
+                        _round + 1,
+                        current_plan.revision,
+                        plan_nudges,
+                    )
         content_parts = []
         reasoning_parts = []
         tool_calls: dict[int, dict[str, str]] = {}
@@ -1534,6 +1683,36 @@ async def chat(
         #                   service 侧因此不清 checkpoint，下次消息可续跑）
         #   content_filter → content_filtered（同属外力打断，不判完成）
         if not tool_calls or finish_reason == "length":
+            # 计划闸门：模型主动收尾（不是被 max_tokens / 内容过滤打断）时，
+            # 计划里还有进行中/待处理项 → 不结束这一轮，先让它给出交代。
+            # 为什么必须拦在这一步：「活干完了」是模型的判断，「计划表已收敛」
+            # 是服务端能核对的事实；两者不一致时直接收尾，用户看到的就是
+            # 「一直卡在第一步，最后一条消息突然全绿」。
+            # 上限共用 PLAN_NUDGE_LIMIT：提醒不是重试机制，不收敛就如实收尾。
+            if (
+                not tool_calls
+                and finish_reason not in ("length", "content_filter")
+                and plans is not None
+                and plan_nudges < PLAN_NUDGE_LIMIT
+            ):
+                current_plan = plans.current(user_id, session_id)
+                nudge = plan_completion_nudge(current_plan)
+                if nudge:
+                    # 收尾话语先落进历史：否则模型会以为「我没说过那句总结」
+                    # 而重复输出一遍。空正文不追加（部分供应商不接受空 assistant）。
+                    if content:
+                        messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "system", "content": nudge})
+                    plan_nudges += 1
+                    rounds_since_plan = 0
+                    logger.info(
+                        "plan_gate_injected request_id=%s round=%d unfinished=%d nudges=%d",
+                        request_id,
+                        _round + 1,
+                        len(current_plan.unfinished()),
+                        plan_nudges,
+                    )
+                    continue
             if finish_reason == "length":
                 end_reason = "output_truncated"
                 logger.warning(

@@ -211,13 +211,17 @@ export async function startBrowserRpcServer(): Promise<BrowserRpcHandle> {
         // 只接受当前选中标签页的导航：阶段 4 起 Agent 默认操作「用户正在看的页面」，
         // 允许它指定任意 tabId 会让「用户看到的就是 Agent 操作的」这一前提失效。
         //
+        // 走 `navigateForAgent` 而不是 `navigate`：前者在零标签页时会先建一个
+        // 再导航，并请求渲染进程展开面板——否则模型必须先求用户手动点开浏览器。
+        //
         // `loadURL` 的失败（目标端口没监听、DNS 解析不了、证书不对）**不是平台故障**。
         // 让它漏上去会被兜底成 500 Internal Server Error，模型只看到「内部错误」，
         // 而真实原因是「本地服务还没起来」——那恰是它自己能处理的信息。
-        const tab = await manager.navigate(url).catch((error: unknown) => {
+        const tab = await manager.navigateForAgent(url).catch((error: unknown) => {
           const detail = error instanceof Error ? error.message : String(error);
+          // 兜底：窗口已销毁等极端路径下仍然可能拿不到标签页。
           if (detail.includes("没有打开的标签页")) {
-            throw new RpcError("no_active_tab", "当前没有选中的标签页", 409);
+            throw new RpcError("no_active_tab", "当前没有可用的标签页", 409);
           }
           throw new RpcError("navigation_failed", `页面加载失败：${detail}`, 502);
         });

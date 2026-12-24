@@ -67,15 +67,30 @@ def test_complete_workspace_path() -> None:
     assert _complete_workspace_path("work/tmp", "abc123") == "work/tmp"
     assert _complete_workspace_path("artifacts/out.md", "abc123") == "artifacts/out.md"
     assert _complete_workspace_path("skills/x", "abc123") == "skills/x"
-    # 无 workspace_id 时原样返回
+    # 无 workspace_id 时裸相对路径补 work/（与 `_command_cwd` 给 shell 的 cwd 一致）。
+    # 原样透传会让模型写的 `app.py` 撞上顶级目录白名单，而 shell 又能写——
+    # 同一个 run 两个视图，模型只会把同一个路径重试到熔断（真实事故）。
+    assert _complete_workspace_path("src/main.py", "") == "work/src/main.py"
+    assert _complete_workspace_path("work/tmp", "") == "work/tmp"
+    # 空路径保持为空：allow_root=False 的工具据此拒绝，防误删整棵 work/
     assert _complete_workspace_path("", "") == ""
-    assert _complete_workspace_path("src/main.py", "") == "src/main.py"
+    assert _complete_workspace_path(".", "") == "."
+    # 绝对路径不在这一层改写：交给 workspace_path 报「必须相对」的准确错误
+    assert _complete_workspace_path("/home/user/x", "") == "/home/user/x"
+
+
+def test_bare_path_without_workspace_is_writable() -> None:
+    """回归：无工作区会话里 `app.py` 必须落进 work/，而不是被白名单拒掉。"""
+    resolved = workspace_path(
+        _complete_workspace_path("app.py", ""), allow_root=False, current_workspace_id=""
+    )
+    assert resolved == "/home/user/work/app.py"
 
 
 def test_tool_definitions_count() -> None:
     toolset = SandboxToolSet(None)  # service 仅在执行时用到
     defs = toolset.tool_definitions()
-    assert len(defs) == 13
+    assert len(defs) == 15
     names = {d["function"]["name"] for d in defs}
     assert names == {
         "sandbox_list_files",
@@ -84,10 +99,12 @@ def test_tool_definitions_count() -> None:
         "sandbox_make_directory",
         "sandbox_move_path",
         "sandbox_delete_path",
+        "run_shell",
         "sandbox_run_command",
         "sandbox_start_process",
         "sandbox_list_processes",
         "sandbox_kill_process",
+        "shell_job",
         "git",
         "git_push",
         "git_remote_branches",

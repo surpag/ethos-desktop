@@ -1,11 +1,13 @@
 """workspace 模块的表结构：workspaces + project_memories。
 
 对应 `docs/archive/p1-workspace-volume-design.md`：
-- workspaces 含 local_root（绑定的本地目录，方案 B）
+- workspaces：一个工作区一行，文件在 `<data_root>/workspace-volumes/{id}`（固定位置）
 - project_memories 存项目指令（kind='user'）与自动记忆（kind='auto'）
 
-旧库可能还留有 volume_id / volume_name / volume_token 三列（远端持久卷时代的字段）。
-本模块不再读写它们；SQLite 允许多出未使用的列，因此不做破坏性的删列迁移。
+旧库可能还留有 volume_id / volume_name / volume_token（远端持久卷）与
+local_root / local_root_prefix（绑定用户目录）几列。**本模块不再读写它们**：
+桌面版工作区根唯一且固定，不存在"指定别处"的情况。SQLite 允许多出未使用的列，
+因此不做破坏性的删列迁移——那需要重建表，风险大于收益。
 """
 
 from __future__ import annotations

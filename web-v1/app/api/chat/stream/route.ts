@@ -15,7 +15,7 @@ export async function POST(request: Request) {
   const chatRequest = await parseChatRequest(request);
   if (!chatRequest) {
     return Response.json(
-      { error: "sessionId, modelId, and a message, image, or uploaded file are required" },
+      { error: "sessionId, modelId, and a message, image, or attached file are required" },
       { status: 400 },
     );
   }
@@ -69,17 +69,25 @@ async function parseChatRequest(request: Request): Promise<ChatRequest | null> {
   const imageIds = "imageIds" in value ? value.imageIds : [];
   const reasoningOptionId = "reasoningOptionId" in value ? value.reasoningOptionId : undefined;
   const uploadPaths = "uploadPaths" in value ? value.uploadPaths : [];
+  // 本机绝对路径（零拷贝附件）。BFF 只做「是字符串数组」这一层形状校验：
+  // 路径是否真的存在、是不是普通文件、用户有没有授权，全由后端按 run 判定——
+  // 这里多判一次只会分裂出第二套规则。
+  const attachmentPaths = "attachmentPaths" in value ? value.attachmentPaths : [];
+  // 工作区文件（沙箱内虚拟路径）。归属与存在性同样由后端按会话工作区判定。
+  const workspacePaths = "workspacePaths" in value ? value.workspacePaths : [];
   // 本次修改：透传 workspaceId（此前 BFF 白名单漏掉该字段，导致后端
   // workspace_id 恒为空，工具层无法自动补全工作区路径、system prompt 也不注入工作区上下文）
   const workspaceId = "workspaceId" in value ? value.workspaceId : undefined;
   if (
     !Array.isArray(imageIds) ||
     !Array.isArray(uploadPaths) || uploadPaths.some((path) => typeof path !== "string" || !path.trim()) ||
+    !Array.isArray(attachmentPaths) || attachmentPaths.some((path) => typeof path !== "string" || !path.trim()) ||
+    !Array.isArray(workspacePaths) || workspacePaths.some((path) => typeof path !== "string" || !path.trim()) ||
     imageIds.some((id) => typeof id !== "string" || !id.trim()) ||
     (workspaceId !== undefined && typeof workspaceId !== "string") ||
     (reasoningOptionId !== undefined && typeof reasoningOptionId !== "string") ||
     !isUUID(value.requestId) || !value.sessionId.trim() || !value.modelId.trim() ||
-    (!value.message.trim() && imageIds.length === 0 && uploadPaths.length === 0)
+    (!value.message.trim() && imageIds.length === 0 && uploadPaths.length === 0 && attachmentPaths.length === 0 && workspacePaths.length === 0)
   ) return null;
 
   const chatRequest: ChatRequest = {
@@ -92,6 +100,13 @@ async function parseChatRequest(request: Request): Promise<ChatRequest | null> {
   };
   if (workspaceId?.trim()) chatRequest.workspaceId = workspaceId.trim();
   if (reasoningOptionId?.trim()) chatRequest.reasoningOptionId = reasoningOptionId.trim();
+  // 空数组不落字段：历史与测试里的请求体保持原样，少一个恒为空的键。
+  if (attachmentPaths.length > 0) {
+    chatRequest.attachmentPaths = attachmentPaths.map((path) => path.trim());
+  }
+  if (workspacePaths.length > 0) {
+    chatRequest.workspacePaths = workspacePaths.map((path) => path.trim());
+  }
   return chatRequest;
 }
 

@@ -78,6 +78,30 @@ def test_tool_error_result_business_vs_system() -> None:
     assert d["retryable"] is False
 
 
+def test_path_parameter_error_is_a_business_error() -> None:
+    """回归：路径/参数不合法（ValueError）必须是**可自救的业务错误**。
+
+    真实事故：无工作区会话里模型写 `app.py`，`workspace_path` 抛 ValueError，
+    被兜底成 tool_failure，文案还写着「这不是你的命令或参数问题」（于是模型
+    不修正参数），同时又计入熔断——连续 3 次后 ToolCircuitBreakerError，
+    整个 run 以 error 结束，用户看到的是「什么都没做就失败了」。
+    """
+    d = json.loads(
+        tool_error_result(
+            "sandbox_write_file",
+            ValueError(
+                "top-level directory must be one of: "
+                "{'skills', 'artifacts', 'work', 'workspace', 'uploads'}"
+            ),
+        )
+    )
+    assert d["kind"] == COMMAND_ERROR
+    assert d["retryable"] is True
+    assert "work/" in d["suggestion"]
+    # 措辞不能再把责任推给"系统"：模型要据此改参数
+    assert "参数" in d["suggestion"]
+
+
 def test_command_stderr_hint_detects_pseudo_success() -> None:
     # exit_code=0 但 stderr 有业务错误（伪成功）
     assert command_stderr_hint("cat: x.py: No such file or directory")

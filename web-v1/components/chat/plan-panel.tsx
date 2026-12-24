@@ -37,6 +37,10 @@ function evidenceHint(item: PlanItem): string {
   if (typeof evidence.expectExitCode === "number") {
     return `已核实：命令退出码 ${evidence.expectExitCode}`;
   }
+  if (evidence.tool) {
+    // 动作类证据只证明「这一步确实执行过该动作」，不证明结论正确——文案如实这么说
+    return `已核实：执行过 ${evidence.tool}`;
+  }
   return item.verified ? "已核实" : "已完成";
 }
 

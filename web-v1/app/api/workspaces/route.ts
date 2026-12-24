@@ -12,8 +12,11 @@ export async function GET(request: Request) {
   return forward(url, { method: "GET" }, request);
 }
 
-// POST /api/workspaces 创建工作区 { name, metadata?, localRoot? }
-// localRoot：绑定本地绝对目录（方案 B）——提供后后端直接以该目录为存储根，无需上传文件
+// POST /api/workspaces 创建工作区 { name, metadata?, sourcePath? }
+// sourcePath 非空 = **引用本机已有目录**（零拷贝：工作区目录做成联接指向它，
+// 文件一个都不复制）；空 = 托管目录，文件靠上传写进去。
+// 路径是否合法（绝对路径、真实目录）由后端判定——BFF 只做「是字符串」这一层
+// 形状检查，多判一次就会分裂出第二套规则。
 export async function POST(request: Request) {
   const userId = await currentUserId();
   if (!userId) return Response.json({ error: "Unauthorized" }, { status: 401 });
@@ -24,7 +27,7 @@ export async function POST(request: Request) {
   } catch {
     return Response.json({ error: "Invalid body" }, { status: 400 });
   }
-  const body = value as { name?: unknown; metadata?: unknown; localRoot?: unknown };
+  const body = value as { name?: unknown; metadata?: unknown; sourcePath?: unknown };
   if (typeof body.name !== "string" || !body.name.trim()) {
     return Response.json({ error: "name is required" }, { status: 400 });
   }
@@ -32,16 +35,18 @@ export async function POST(request: Request) {
     body.metadata && typeof body.metadata === "object"
       ? (body.metadata as Record<string, unknown>)
       : undefined;
-  const localRoot =
-    typeof body.localRoot === "string" && body.localRoot.trim()
-      ? body.localRoot.trim()
-      : undefined;
+  const sourcePath = typeof body.sourcePath === "string" ? body.sourcePath.trim() : "";
   return forward(
     `${runtimeURL}/internal/workspaces`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId, name: body.name.trim(), metadata, localRoot }),
+      body: JSON.stringify({
+        userId,
+        name: body.name.trim(),
+        metadata,
+        ...(sourcePath ? { sourcePath } : {}),
+      }),
     },
     request,
   );

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Iterator
 
 from .isolation.errors import SandboxUnavailable
 from .permissions.types import COMMAND_ERROR, TOOL_FAILURE
+
+logger = logging.getLogger(__name__)
 
 # 工具错误分类：取值定义在 `permissions.types`（唯一权威源）——因为「谁该重试、
 # 谁该计熔断、谁该显示成失败」这三件事必须由同一张表回答。这里只做再导出，
@@ -17,6 +21,7 @@ __all__ = [
     "COMMAND_ERROR",
     "TOOL_FAILURE",
     "ToolRegistry",
+    "bump_tool_trace",
     "command_stderr_hint",
     "describe_tool_failure",
     "record_tool_trace",
@@ -56,6 +61,20 @@ def record_tool_trace(**fields: Any) -> None:
     meta = _tool_trace.get()
     if meta is not None:
         meta.update(fields)
+
+
+def bump_tool_trace(key: str, amount: int = 1) -> None:
+    """累加计数器字段；不在 scope 内时静默忽略。
+
+    `record_tool_trace` 是**覆盖**语义，只能表达"最后一次的值"。次数类指标
+    （一次工具调用起了几个子进程）必须累加，否则并发分支写同一个 key 时后写的
+    会把先写的抹掉，统计出来的次数比实际少——而这类指标正是用来判断
+    "shell 依赖有没有真的下降"的，少数一次就足以得出反向结论。
+    """
+    meta = _tool_trace.get()
+    if meta is None:
+        return
+    meta[key] = int(meta.get(key) or 0) + amount
 
 
 # 浏览器结果进 trace 时的字段白名单。
@@ -152,6 +171,19 @@ _BUSINESS_ERRORS: tuple[tuple[type[Exception], str], ...] = (
         "该 PID 不属于当前会话的沙箱，或对应进程已经退出（pid 可能已被系统复用）。"
         "请先用 sandbox_list_processes 查看仍存活的进程，再按其中的 pid 操作。",
     ),
+    (
+        # 参数/路径格式不合法（`workspace_path` 的白名单、offset/limit 越界等）。
+        # **必须归到 business error**：这是模型能自救的输入错误，不是系统故障。
+        # 曾经它落到兜底的 tool_failure，于是模型收到「这不是你的命令或参数问题」
+        # （于是不再修正参数），同时又计入熔断——三次路径写错就把整个 run 打死
+        # （真实事故：无工作区会话里模型写 `app.py`，3 次后 ToolCircuitBreakerError）。
+        ValueError,
+        (
+            "这属于参数问题，可以自救：沙箱路径必须以 skills/ artifacts/ work/ workspace/ "
+            "uploads/ 之一开头（没有绑定工作区时默认落在 work/，例如 app.py 就是 work/app.py）；"
+            "数值参数需在允许范围内。请按错误信息修正后重试。"
+        ),
+    ),
 )
 
 
@@ -228,26 +260,70 @@ def command_stderr_hint(stderr: str) -> str | None:
     return None
 
 
+#: 实验用开关：逗号分隔的工具名，注册时整条摘掉（定义不出现、调用被拒）。
+#:
+#: 存在的唯一理由是 A/B 对照——要比较「有 sandbox_grep」与「没有」的差别，就必须能
+#: 只摘掉一个工具，而其余一切（模型、Prompt、权限、工作区）保持不变。静态工具此前
+#: 没有任何过滤机制，MCP 的 `enabled` 只管 MCP。
+#:
+#: 只做减法：它不能凭空加出工具，所以配置错了也不会扩大能力面。名字拼错时启动日志
+#: 会告警——静默失效会让 A 组其实带着工具跑，而结果看上去完全正常。
+DENY_ENV = "ETHOS_TOOLS_DISABLED"
+
+
+def _denied_from_env() -> set[str]:
+    raw = os.getenv(DENY_ENV, "")
+    return {name.strip() for name in raw.split(",") if name.strip()}
+
+
 class ToolRegistry:
     """汇总多个工具集，统一提供工具定义与执行分发。"""
 
-    def __init__(self, tool_sets: list) -> None:
+    def __init__(self, tool_sets: list, *, disabled: set[str] | None = None) -> None:
         self._tool_sets = tool_sets
+        self._disabled = _denied_from_env() if disabled is None else set(disabled)
         self._by_name: dict[str, object] = {}
         for tool_set in tool_sets:
             for definition in tool_set.tool_definitions():
                 self._by_name[definition["function"]["name"]] = tool_set
+        unknown = self._disabled - set(self._by_name)
+        if unknown:
+            # 拼错的名字必须出声：静默失效会让 A 组其实仍带着 sandbox_grep 跑，
+            # 而两组数据看上去都正常——这是最难发现的一类实验污染。
+            logger.warning(
+                "tools_disabled_unknown_names names=%s known=%d",
+                ",".join(sorted(unknown)),
+                len(self._by_name),
+            )
+        if self._disabled:
+            logger.warning(
+                "tools_disabled names=%s —— 仅供 A/B 实验，生产环境不要设置 %s",
+                ",".join(sorted(self._disabled)),
+                DENY_ENV,
+            )
+
+    @property
+    def disabled(self) -> set[str]:
+        return set(self._disabled)
 
     def tool_definitions(self) -> list[dict]:
-        return [d for tool_set in self._tool_sets for d in tool_set.tool_definitions()]
+        return [
+            definition
+            for tool_set in self._tool_sets
+            for definition in tool_set.tool_definitions()
+            if definition["function"]["name"] not in self._disabled
+        ]
 
     def has(self, name: str) -> bool:
         """该名字是否是本注册表里已注册的工具。
 
         权限裁决要用它区分「未注册」（模型幻觉的名字）与「已注册但未声明能力」
         （平台漏登记）——两者都必须拒绝，但排查方向完全相反。
+
+        被实验开关摘掉的工具按「未注册」处理：它确实不在本次的工具清单里，模型
+        调用它属于同一种错误，没有任何理由让裁决层放行一个不会出现的工具。
         """
-        return name in self._by_name
+        return name in self._by_name and name not in self._disabled
 
     async def execute(
         self,
@@ -273,6 +349,8 @@ class ToolRegistry:
         一次。防回归用例见 `tests/test_tool_registry_forwarding.py`。
         """
         tool_set = self._by_name.get(name)
+        if name in self._disabled:
+            tool_set = None
         if tool_set is None:
             # 模型幻觉出的工具名是**模型错误**，不是系统故障：写成 tool_failure 会被
             # 熔断统计当成「工具坏了」，三次幻觉就能把整轮任务杀掉。

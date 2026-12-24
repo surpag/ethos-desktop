@@ -57,7 +57,13 @@ class WorkspaceMemoryStore:
     # ---- 自动记忆（kind='auto'，多条） ----
 
     async def add(self, user_id: str, workspace_id: str, content: str, kind: str = KIND_AUTO) -> int:
-        """新增一条记忆；UNIQUE 冲突（已存在同内容同 kind）时返回已有 id（幂等）。"""
+        """新增一条记忆；UNIQUE 冲突（已存在同内容同 kind）时返回已有 id（幂等）。
+
+        注意（阶段 1 起）：新代码不再往 `kind='auto'` 写入——长期记忆统一走
+        `internal/memory`（`memories` 表，带状态机与来源证据）。这个入口保留
+        是为了不改现有调用方与旧接口；历史数据由 `internal/memory/migrate.py`
+        搬到新表，源表不删不改。
+        """
         try:
             async with self._db.execute(
                 "INSERT INTO project_memories (user_id, workspace_id, kind, content) "

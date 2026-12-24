@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
 
 /**
  * 主窗口与 Electron Main 之间唯一的桥。
@@ -39,6 +39,52 @@ const browserApi = {
       ipcRenderer.removeListener("browser:toggle-request", wrapped);
     };
   },
+  /**
+   * Agent 请求展开面板（单向、幂等）。
+   *
+   * 与 `onToggleRequest` 分开是刻意的：toggle 的语义是「用户想切换」，
+   * Agent 的语义是「我需要用户看见这一页」，绝不能在面板已打开时把它关掉。
+   */
+  onOpenRequest(listener: () => void): () => void {
+    const wrapped = () => listener();
+    ipcRenderer.on("browser:open-request", wrapped);
+    return () => {
+      ipcRenderer.removeListener("browser:open-request", wrapped);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld("ethosBrowser", browserApi);
+
+/**
+ * 本地文件路径桥：用户选中的 File → 真实路径。
+ *
+ * 只把「一个 File 对象」换成一个字符串，**不读文件内容、不落盘**。附件权限由
+ * 后端按 run 一次性授权（`sandbox/attachments.py`），这里不是边界，只是取值。
+ *
+ * 拿不到路径时返回空串而不是抛异常：浏览器里预览的虚拟项、被拦截的拖拽都会
+ * 走到这里，抛出去会让整个选择动作失败，而正确处置是回退到传统上传。
+ */
+const filesApi = {
+  pathForFile(file: File): string {
+    try {
+      return webUtils.getPathForFile(file) ?? "";
+    } catch {
+      return "";
+    }
+  },
+  /**
+   * 弹系统目录选择框，返回选中的绝对路径；取消返回空串。
+   *
+   * 只有这一条：**选一个目录**。不提供列目录、读文件的能力——路径拿去给后端
+   * 建工作区联接，读不读得到由后端的路径校验说话。
+   *
+   * 用系统对话框而不是让页面枚举 8 万个 File：枚举本身就要几十秒，而且拿到的
+   * 是一堆没有落点的文件对象。
+   */
+  pickDirectory(): Promise<string> {
+    return ipcRenderer.invoke("files:pick-directory");
+  },
+};
+
+contextBridge.exposeInMainWorld("ethosFiles", filesApi);

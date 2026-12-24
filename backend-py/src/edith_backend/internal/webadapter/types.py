@@ -24,6 +24,10 @@ class MessageRequest(BaseModel):
     message: str = ""
     image_ids: list[str] = Field(default_factory=list)
     upload_paths: list[str] = Field(default_factory=list)
+    #: 本地文件绝对路径（只读引用，零拷贝；不经过上传）
+    attachment_paths: list[str] = Field(default_factory=list)
+    #: 工作区目录树里选中的文件（沙箱内虚拟路径，如 workspace/{id}/src/a.py）
+    workspace_paths: list[str] = Field(default_factory=list)
     model_id: str = ""
     reasoning_option_id: str = ""
     workspace_id: str = ""

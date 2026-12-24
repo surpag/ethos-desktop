@@ -22,13 +22,12 @@ from starlette.requests import Request
 
 from . import config
 from .database import open_database
-from .internal import http_utils
+from .internal import http_utils, log_context
 from .internal import isolation as isolation_layer
-from .internal import log_context
 from .internal.agentrun import Dependencies, Service
 from .internal.agentrun.plan_tools import PlanToolSet
-from .internal.browser import BrowserService, BrowserToolSet, bind_browser_service
 from .internal.agentrun.run_plan import RunPlanRegistry
+from .internal.browser import BrowserService, BrowserToolSet, bind_browser_service
 from .internal.conversation import new_module as new_conversation_module
 from .internal.cronadapter import Adapter as CronAdapter
 from .internal.cronjob import create_schema as create_cronjob_schema
@@ -38,6 +37,17 @@ from .internal.gitops import resolve_git_identity
 from .internal.gitops.http import HTTP as GitopsHTTP
 from .internal.gitops.orchestrator import WorkspacePush
 from .internal.images import new_module as new_images_module
+from .internal.memory import (
+    ExtractionLog,
+    ExtractionScheduler,
+    MemoryExtractor,
+    extraction_enabled,
+)
+from .internal.memory import MemoryRecaller
+from .internal.memory import MemoryStore as LongTermMemoryStore
+from .internal.memory import build_memory_router as build_long_term_memory_router
+from .internal.memory import create_schema as create_memory_schema
+from .internal.memory import migrate_legacy_auto as migrate_legacy_memories
 from .internal.models import DEFAULT_MODEL_ID, CustomModels
 from .internal.models import create_schema as create_models_schema
 from .internal.models import new_module as new_models_module
@@ -46,6 +56,8 @@ from .internal.sandbox import AgentInput as SandboxAgentInput
 from .internal.sandbox import SandboxToolSet
 from .internal.sandbox import Service as SandboxService
 from .internal.sandbox import create_schema as create_sandbox_schema
+from .internal.sandbox import job_logs as sandbox_job_logs
+from .internal.sandbox import jobs as sandbox_jobs
 from .internal.sandbox import processes as sandbox_processes
 from .internal.session import SessionStore
 from .internal.session import create_schema as create_session_schema
@@ -127,6 +139,8 @@ async def lifespan(app: FastAPI):
     db = await open_database(config.database_path())
     await create_session_schema(db)
     await create_workspace_schema(db)
+    # 长期记忆层依赖 workspaces / project_memories（迁移要读旧表），必须排在 workspace 之后
+    await create_memory_schema(db)
     await create_sandbox_schema(db)
     await create_cronjob_schema(db)
     await create_models_schema(db)
@@ -152,6 +166,17 @@ async def lifespan(app: FastAPI):
             "用 `edith-processes inspect` 查看详情，`retry <pid>` 重新核验，"
             "`acknowledge <pid> --reason ...` 确认暂不处理",
             list(recovery.unknown),
+        )
+
+    # 上次运行留下的 Job 如果还停在 running，它的退出码已经**永远拿不到了**
+    # （`reap` 的 task 随进程消失）。这里标成 UNKNOWN 而不是 FAILED：进程可能
+    # 还在跑（本项目的语义是"run 结束不回收"），把"无法判断"写成"失败"会让
+    # 下一次排查指向错误方向。
+    stale_jobs = sandbox_jobs.recover()
+    if stale_jobs:
+        logger.warning(
+            "shell_job_recovered_unknown count=%d —— 上次运行的后台任务无法确认退出码",
+            stale_jobs,
         )
 
     # 沙箱执行审计：表由隔离层自己维护（它比 trace 更靠近执行链），
@@ -184,6 +209,47 @@ async def lifespan(app: FastAPI):
     # 本地沙箱把 `workspace/{id}` junction 到同一个位置，所以两边看到的是同一份文件。
     workspace_volumes = WorkspaceVolumeService(workspaces)
     workspace_memories = WorkspaceMemoryStore(db)
+
+    # 长期记忆：数据层 + 管理接口（阶段 1）+ 召回注入（阶段 3）。
+    # 旧 `kind='auto'` 记忆在这里搬进新表；迁移可重入（已应用则整段跳过），
+    # 失败不阻塞启动：搬不动只意味着管理界面少几条历史，不该让后端起不来。
+    #
+    # 迁移**不删源表**，所以旧链路 `load_injectable` 仍会读到同一批 auto 行。
+    # 注入切到新表后（阶段 3），configuration 只从旧表读 `kind='user'` 指令，
+    # 否则同一条约定会被注入两遍。
+    long_term_memories = LongTermMemoryStore(db)
+    try:
+        await migrate_legacy_memories(db)
+    except Exception:  # 迁移失败不阻塞启动
+        logger.warning("legacy memory migration failed", exc_info=True)
+
+    # 召回（阶段 3）：user 级全量、workspace 级按当前输入检索、会话段取摘要 + 未完成计划。
+    # 注入开关是独立的（`EDITH_MEMORY_INJECT_ENABLED`）：抽取与注入必须能分别关，
+    # 否则「注入把模型带偏了」和「抽取抽错了」两件事无法区分。
+    memory_recall = MemoryRecaller(
+        long_term_memories, summaries=session_store, plans=plan_store
+    )
+
+    # 记忆抽取（阶段 2）：run 结束后在后台跑「规则预筛 → Judge → 落库」。
+    # 关掉总开关时不建调度器：run 侧看到 `memory_extractions is None` 就整段跳过，
+    # 与 `traces=None` 的处理一致（没有能力时不要假装有）。
+    memory_extractions: ExtractionScheduler | None = None
+    if extraction_enabled():
+        extraction_log = ExtractionLog(db)
+        try:
+            # 上一进程被强杀时，任务停在 running；不标记就等于「静默消失」。
+            await extraction_log.recover_interrupted()
+        except Exception:  # 登记修复失败不阻塞启动
+            logger.warning("memory extraction recovery failed", exc_info=True)
+        memory_extractions = ExtractionScheduler(
+            MemoryExtractor(
+                store=long_term_memories,
+                log=extraction_log,
+                messages=session_store,
+                traces=traces,
+                usage=usage.recorder,
+            )
+        )
 
     # Skill：一份目录，没有作用域。内置 Skill 在启动时铺进去（目标已存在就跳过，
     # 用户改过的内容不会被升级覆盖回去）。目录本身由 LocalSandbox junction 到
@@ -223,7 +289,9 @@ async def lifespan(app: FastAPI):
             browser_tools,
         ]
     )
-    mcp_runtime = MCPRuntime(users.mcp)
+    # 凭据单点：MCP header 里的 {{ETHOS_GITHUB_TOKEN}} 用「设置 → Git 仓库」的 PAT 替换，
+    # 用户不必在两个地方各填一次同一个令牌。
+    mcp_runtime = MCPRuntime(users.mcp, users.git_credentials.load_token)
 
     agent_runs = Service(
         Dependencies(
@@ -246,9 +314,13 @@ async def lifespan(app: FastAPI):
             # 工作区上下文快照的取数端：绑定状态必须在 run 开始时进入执行链，
             # 否则「绑定目录」只活在面板那条链里（P0-2 的根因）
             workspace_contexts=workspace_volumes,
+            # 工作区记录的取数端：把绑定仓库写进系统提示，模型不用猜 owner/repo
+            workspace_records=workspaces,
             tool_definitions=tools.tool_definitions(),
             tool_executor=tools,
             traces=traces,
+            memory_extractions=memory_extractions,
+            memory_recall=memory_recall,
         )
     )
     # 上一个进程遗留的待批准已经没有等待者了：留着它们，界面上会出现一张
@@ -273,6 +345,9 @@ async def lifespan(app: FastAPI):
     app.include_router(build_workspace_router(workspaces, workspace_volumes))
     app.include_router(build_instruction_router(workspace_memories))
     app.include_router(build_memory_router(workspace_memories))
+    app.include_router(
+        build_long_term_memory_router(long_term_memories, workspaces)
+    )
     app.include_router(conversations.http.router)
     app.include_router(SkillsHTTP(skills).router)
     app.include_router(SandboxHTTP(sandboxes).router)
@@ -300,9 +375,20 @@ async def lifespan(app: FastAPI):
     # 继续占着工作区文件——Windows 上表现为"目录删不掉"，且没有任何界面能看见它们。
     # 每个会话的回收条数由 `processes.release()` 自己记日志，这里不再重复统计。
     sandbox_processes.release_all()
+    # 回收后 Job 都进入终态，这时才淘汰过旧记录：过早清理会把"刚才被 kill 的
+    # 那条"一起删掉，用户下次查看时只剩一个空列表。
+    sandbox_jobs.sweep()
+    # 日志与 Job 记录同一保留期。放在 `release_all()` 之后：此时所有后台进程都已
+    # 终止，不会出现"删到一半还在写"（Windows 上删被占用的句柄直接失败）。
+    sandbox_job_logs.prune_under(config.data_root() / "sandbox")
     # 先摘掉审计单例再关连接：否则后续若有命令落一条记录，会写到一个已关闭的
     # 连接上（表现为 "Cannot operate on a closed database" 的噪声日志）。
     isolation_layer.store.reset()
+    # 记忆抽取是后台任务：必须在关连接之前收尾。顺序反过来的话，任务会拿着
+    # 一个已关闭的连接继续写库，报错只是一行 "Cannot operate on a closed database"，
+    # 而它本该写进去的记忆静默消失。
+    if memory_extractions is not None:
+        await memory_extractions.drain()
     await db.close()
 
 

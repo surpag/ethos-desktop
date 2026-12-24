@@ -129,6 +129,20 @@ export type ChatRequest = {
   message: string;
   imageIds: string[];
   uploadPaths: string[];
+  /**
+   * 用户本次选择的**本机绝对路径**（零拷贝只读引用）。
+   *
+   * 与 `uploadPaths` 的区别：那些已经传进沙箱 `uploads/`，这些原地不动，
+   * 由后端按 run 授权只读。只有桌面端拿得到（`localPathForFile`）。
+   */
+  attachmentPaths?: string[];
+  /**
+   * 用户从**工作区目录树**里选中的文件（沙箱内虚拟路径，`workspace/{id}/…`）。
+   *
+   * 第三种附件来源，和上面两类都不同：文件已经躺在沙箱里，既不上传也不授权，
+   * 后端只校验「它确实属于当前会话的工作区」。
+   */
+  workspacePaths?: string[];
   modelId: string;
   reasoningOptionId?: string;
   workspaceId?: string;
@@ -182,11 +196,13 @@ export type PlanItem = {
   status: PlanItemStatus;
   /** true = 该 done 项的证据已通过服务端核对（模型无法自己写 true） */
   verified?: boolean | null;
-  /** 服务端解析后的证据：命中哪次工具调用、哪个路径 / 退出码 */
+  /** 服务端解析后的证据：命中哪次工具调用、哪个路径 / 退出码 / 工具动作 */
   evidence?: {
     toolCallIds?: string[];
     path?: string;
     expectExitCode?: number;
+    /** 动作类证据：这一步只执行了某个工具（读文件 / 打开页面），没有文件或退出码可给 */
+    tool?: string;
   } | null;
 };
 

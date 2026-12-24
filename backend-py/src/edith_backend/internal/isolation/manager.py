@@ -70,6 +70,8 @@ class ExecPlan:
     limitations: tuple[str, ...] = field(default=())
     #: Windows 下承载本次命令的脚本文件（`finish` 负责删除）
     script_path: str = ""
+    #: ASRT settings 文件路径（长驻会话复用同策略会话时要用；其余后端为空）
+    settings_path: str = ""
 
     @property
     def uses_shell(self) -> bool:
@@ -338,6 +340,7 @@ def plan(
                 script=script,
             ),
             script_path=str(script) if script is not None else "",
+            settings_path=str(settings),
             env=safe_env,
             command=command,
             dropped_env=dropped,

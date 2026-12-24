@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Archive, ArchiveRestore, Blocks, ChevronDown, ChevronRight, Clock3, Folder, FolderPlus, MessageSquare, MessageSquarePlus, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, Blocks, Brain, ChevronDown, ChevronRight, Clock3, Folder, FolderPlus, MessageSquare, MessageSquarePlus, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 import { useState } from "react";
 
 type ConversationItem = {
@@ -16,9 +16,11 @@ type WorkspaceItem = {
 
 type ConversationListProps = {
   activeSessionID: string;
-  activePage?: "chat" | "tasks" | "extensions";
+  activePage?: "chat" | "tasks" | "extensions" | "memory";
   isLoading: boolean;
   sessions: ConversationItem[];
+  /** 待确认记忆数。为 0 时不显示角标——一个恒等于 0 的红点会变成噪音。 */
+  pendingMemoryCount?: number;
   /** 正在执行的会话 ID（可多个）。来自 ChatPage 的运行态表，不由本组件推断。 */
   runningSessionIDs?: string[];
   workspaces?: WorkspaceItem[];
@@ -41,6 +43,7 @@ export function ConversationList({
   activePage = "chat",
   isLoading,
   sessions,
+  pendingMemoryCount = 0,
   runningSessionIDs = [],
   workspaces = [],
   activeWorkspaceID = null,
@@ -231,7 +234,7 @@ export function ConversationList({
           <Clock3 className="size-4" />定时任务
         </Link>
         <Link
-          className={`mb-4 flex h-8 items-center gap-2 rounded-lg px-2.5 text-sm font-medium transition-colors ${
+          className={`mb-1 flex h-8 items-center gap-2 rounded-lg px-2.5 text-sm font-medium transition-colors ${
             activePage === "extensions"
               ? "bg-accent-soft text-accent"
               : "text-muted hover:bg-surface-subtle hover:text-ink"
@@ -239,6 +242,26 @@ export function ConversationList({
           href="/extensions"
         >
           <Blocks className="size-4" />扩展
+        </Link>
+        <Link
+          className={`mb-4 flex h-8 items-center gap-2 rounded-lg px-2.5 text-sm font-medium transition-colors ${
+            activePage === "memory"
+              ? "bg-accent-soft text-accent"
+              : "text-muted hover:bg-surface-subtle hover:text-ink"
+          }`}
+          href="/memory"
+          title={
+            pendingMemoryCount > 0
+              ? `${pendingMemoryCount} 条记忆等你确认`
+              : "查看 ETHOS 记住的内容"
+          }
+        >
+          <Brain className="size-4" />记忆
+          {pendingMemoryCount > 0 && (
+            <span className="ml-auto rounded-full bg-warning-soft px-1.5 py-0.5 text-[10px] font-semibold leading-none text-warning">
+              {pendingMemoryCount > 99 ? "99+" : pendingMemoryCount}
+            </span>
+          )}
         </Link>
       </div>
 

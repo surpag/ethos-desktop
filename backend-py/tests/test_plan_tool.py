@@ -138,7 +138,12 @@ def test_success_persists_and_emits_snapshot() -> None:
     asyncio.run(go())
 
 
-def test_rejection_is_actionable_and_does_not_emit() -> None:
+def test_unverified_done_lands_as_pending_with_actionable_rejection() -> None:
+    """证据不过不是整批消失：计划照常落地（该项按 pending），并逐条说明哪项没过。
+
+    整批作废曾经让「上一步证据写错」连带丢掉「下一步已开始」，界面于是停在
+    第一步直到 run 结束——这是最影响观感的一条，不是可选的宽容。
+    """
     async def go() -> None:
         db, store = await _setup()
         try:
@@ -165,6 +170,66 @@ def test_rejection_is_actionable_and_does_not_emit() -> None:
                                 "title": "写 a.py",
                                 "status": STATUS_DONE,
                                 "evidence": {"path": "src/a.py"},
+                            },
+                            {"id": "2", "title": "跑测试", "status": STATUS_IN_PROGRESS},
+                        ],
+                    },
+                    "u1",
+                    "s1",
+                )
+            )
+            assert result["ok"] is True
+            assert result["items"][0]["status"] == "pending"  # 没被证明 → 不能打勾
+            assert result["items"][1]["status"] == STATUS_IN_PROGRESS
+            assert result["rejected"] and any(
+                "还没有任何已完成的工具调用" in reason
+                for reason in result["rejected"]
+            )
+            assert "suggestion" in result
+            # 有变更就必须广播 + 落库（否则界面看不到这次推进）
+            assert len(events) == 1
+            assert await store.latest("u1", "s1") is not None
+        finally:
+            await db.close()
+
+    asyncio.run(go())
+
+
+def test_no_effective_change_does_not_broadcast() -> None:
+    """纯无效更新（状态本来就是这样）仍然不发事件、不落库。"""
+    async def go() -> None:
+        db, store = await _setup()
+        try:
+            from edith_backend.internal.agentrun.run_plan import RunPlanRegistry
+
+            registry = RunPlanRegistry()
+            events: list = []
+            registry.open(
+                user_id="u1",
+                session_id="s1",
+                request_id="r1",
+                facts=[],
+                emit=events.append,
+            )
+            tool_set = PlanToolSet(registry, store)
+            await tool_set.execute(
+                "plan_update",
+                {"mode": "set", "items": [{"id": "1", "title": "写 a.py"}]},
+                "u1",
+                "s1",
+            )
+            events.clear()
+
+            result = json.loads(
+                await tool_set.execute(
+                    "plan_update",
+                    {
+                        "mode": "update",
+                        "items": [
+                            {
+                                "id": "1",
+                                "status": STATUS_DONE,
+                                "evidence": {"path": "src/a.py"},
                             }
                         ],
                     },
@@ -174,11 +239,8 @@ def test_rejection_is_actionable_and_does_not_emit() -> None:
             )
             assert result["kind"] == "verification_failed"
             assert result["retryable"] is True  # 业务性拒绝：可修正后重试，不触发熔断
-            assert any("还没有任何已完成的工具调用" in failure for failure in result["failures"])
-            assert "suggestion" in result
-            # 被拒绝的更新不广播、不落库
             assert events == []
-            assert await store.latest("u1", "s1") is None
+            assert (await store.latest("u1", "s1"))["revision"] == 1
         finally:
             await db.close()
 

@@ -7,19 +7,16 @@ Run 主流程：规范化 → 校验 → 会话准入 → 配置聚合 → 记�
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import re
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
-
-from openai import AsyncOpenAI
 
 from ..agentstream.outcome import derive_outcome
 from ..agentstream.types import APIError, Event, SessionUsage
 from ..browser import release_browser_control
+from ..memory.extraction import ExtractionJob, ExtractionScheduler
+from ..memory.recall import MODE_AUTO
 from ..models.catalog import DEFAULT_MODEL_ID, Catalog, ModelDefinition
 from ..permissions.chain import resolve_effective_level
 from ..session.approval_store import ApprovalStore
@@ -33,7 +30,6 @@ from ..trace import (
     DEGRADE_MODEL,
     ERROR,
     MCP,
-    MEMORY,
     OK,
     PREPARE,
     RESUME,
@@ -43,7 +39,8 @@ from ..trace import (
 from ..trace import format_traceback as _format_traceback
 from ..trace.store import Store as TraceStore
 from ..usage.recorder import Recorder, RunAlreadyExists
-from ..usage.types import Run, Summary, Tokens
+from ..sandbox.attachments import registry as attachment_registry
+from ..usage.types import Run, Summary
 from ..userconfig.providers import Providers
 from ..userconfig.settings import Settings
 from ..workspace.context import WorkspaceContext, WorkspaceUnavailableError
@@ -53,7 +50,6 @@ from .execution import (
     ToolCircuitBreakerError,
     chat,
     elapsed_ms,
-    tokens_from_usage,
 )
 from .progress import ProgressRecorder
 from .run_log import RunEventLog
@@ -78,15 +74,25 @@ class WorkspaceLevelSource(Protocol):
     async def get_permission_level(self, user_id: str, workspace_id: str) -> str: ...
 
 
+class WorkspaceRecordSource(Protocol):
+    """工作区记录的取数端（由 `workspace.WorkspaceStore` 实现）。
+
+    只声明 `get`：目前唯一的用途是读 `metadata.gitRemoteUrl` 写进系统提示，
+    让模型知道「这个项目对应哪个远端仓库」。工作区的其它职责仍留在实现侧。
+    """
+
+    async def get(self, user_id: str, workspace_id: str) -> dict | None: ...
+
+
 class WorkspaceContextSource(Protocol):
     """工作区上下文快照的取数端（由 `workspace.WorkspaceVolumeService` 实现）。
 
-    只声明这一件事。**绑定记录加载、磁盘探测、状态解析都留在实现侧**：agentrun
-    不碰 `_local_roots`、不读库、不 stat 磁盘，否则执行服务会被拖成半个工作区模块。
+    只声明这一件事。**磁盘探测与状态解析留在实现侧**：agentrun 不读库、不 stat
+    磁盘，否则执行服务会被拖成半个工作区模块。
 
-    依赖的只有 `WorkspaceContext` 这个不可变数据契约（五个状态 + 根路径），
-    不是具体存储实现——这是刻意接受的依赖：执行层必须知道"这次执行认定哪个根"，
-    否则绑定状态永远进不了决策过程（P0-2 的核心缺陷）。
+    依赖的只有 `WorkspaceContext` 这个不可变数据契约（状态 + 根路径），不是具体
+    存储实现——这是刻意接受的依赖：执行层必须知道"这次执行的根能不能用"，
+    否则目录不可用时只会表现为一堆难懂的写盘错误。
     """
 
     async def capture(self, user_id: str, workspace_id: str) -> WorkspaceContext: ...
@@ -118,9 +124,16 @@ class Dependencies:
     workspaces: WorkspaceLevelSource | None = None
     #: 工作区上下文快照来源；为 None 时不做绑定状态判定（单测与老装配路径）
     workspace_contexts: WorkspaceContextSource | None = None
+    #: 工作区记录来源；为 None 时不把绑定仓库写进系统提示
+    workspace_records: WorkspaceRecordSource | None = None
     tool_definitions: list[dict] = field(default_factory=list)
     tool_executor: object | None = None
     traces: TraceStore | None = None
+    #: 记忆抽取的后台调度器（阶段 2）；为 None 时不抽取（单测 / 关掉总开关）
+    memory_extractions: ExtractionScheduler | None = None
+    #: 记忆召回源（阶段 3）；为 None 时退回旧的 `load_injectable`
+    #: （工作区指令 + 旧表 kind='auto'），行为与阶段 2 一致。
+    memory_recall: object | None = None
 
 
 @dataclass
@@ -147,6 +160,8 @@ class Service:
             deps.mcp,
             deps.memories,
             deps.constraints,
+            deps.workspace_records,
+            deps.memory_recall,
         )
         self.store = deps.store
         self.constraints = deps.constraints
@@ -179,6 +194,8 @@ class Service:
         self.memories = deps.memories
         # trace 落盘器；为 None 时打点全部空转（可作总开关）
         self.traces = deps.traces
+        # 记忆抽取调度器；为 None 时整段跳过（与 traces 同一种可选依赖的处理）
+        self.memory_extractions = deps.memory_extractions
 
     async def run(self, request: Request) -> tuple[Stream | None, Error | None]:
         """按「会话准入 → 配置聚合 → 记录用量 → 启动流式执行」启动一次任务。"""
@@ -294,6 +311,9 @@ class Service:
             self.workspace_lanes.release(
                 request.user_id, request.workspace_id, request.session_id
             )
+            # 这次 run 不会执行，但它已经拿到了附件授权：在这里回收，
+            # 不要指望 _run 的 finally —— 那个 task 根本没被创建。
+            attachment_registry.close(request.request_id)
             return await _abort(Error("request_conflict", "agent run already exists"))
 
         # 持久化用户消息，供会话历史回放（带工作区归属，NULL = 普通对话）
@@ -429,6 +449,12 @@ class Service:
         run = self.active.get(request_id)
         if run is None or run.user_id != user_id:
             return Error("not_found", "agent run not found")
+        # 取消入口只此一处（HTTP cancel → webadapter → 这里）。单独记一条，
+        # 才分得清「用户点停止」与「超时/异常自己结束」——两者在下游都表现为
+        # CancelledError，只看收尾日志无法回溯是谁发起的。
+        logger.info(
+            "agentrun cancel_requested request_id=%s user=%s", request_id, user_id
+        )
         self.user_stops.mark(request_id)
         # 先唤醒审批等待者再取消 task：反过来会留下一个「没人唤醒的 await」，
         # 表现为取消之后要等满审批超时才真正结束。
@@ -461,9 +487,9 @@ class Service:
     ) -> WorkspaceContext | None:
         """抓一次工作区快照；没有工作区、或没装配取数端时返回 None。
 
-        **绑定态异常直接抛 `WorkspaceUnavailableError`**（fail-closed）：本次执行拒绝
-        开始，由 `_run` 的既有异常收尾报 `workspace_unavailable`——绝不回退到未绑定的
-        `workspace-volumes/{id}`，否则用户会看到"绑定目录里的文件凭空消失"。
+        **根不可用直接抛 `WorkspaceUnavailableError`**（fail-closed）：本次执行拒绝
+        开始，由 `_run` 的既有异常收尾报 `workspace_unavailable`——绝不静默换一个目录
+        继续跑，否则用户会看到"工作区里的文件凭空消失"。
 
         调用点约束（见 `docs/p0-2-preflight-verification.md` §1.3）：必须在 `_run` 的
         `try` 内、`set_task_status("in_progress")` 之前。放到 `try` 外面，就要多一处
@@ -772,6 +798,9 @@ class Service:
             # 否则注册表里会留下一条「活跃计划」，下次同会话的 run 只能覆盖它。
             if self.plans is not None:
                 self.plans.close(request.request_id)
+            # 附件授权同理：它是一次 run 的能力，不是会话的。漏掉 close 等于把
+            # 「用户这次选的文件」延长成「这个进程活着就能一直读」。
+            attachment_registry.close(request.request_id)
             # 审批同理，但落库口径不同：run 都结束了还没人决策的那条待批，
             # 再也不可能被批准（没有等待者了）。留在库里就是一张幽灵卡片，
             # 刷新后还会提示用户来点一个点了也没用的按钮。
@@ -794,19 +823,18 @@ class Service:
             self.active.pop(request.request_id, None)
             self.user_stops.take(request.request_id)
 
-            # 调用一次模型，自动记忆写入（它本身是一次真实模型调用，必须计入用量）。
-            #
-            # 顺序说明：这一步放在 `None` 哨兵**之前**，才有机会把「补记后的用量」
-            # 作为事件推给前端。否则哨兵一发，流就结束了，前端只能等下次刷新才看
-            # 到真实数字——那正是「实时值与历史值不同源」的老问题。
-            # 哨兵本身放在 finally：它是「流结束」的唯一信号，缺了它 SSE 连接会
+            # 哨兵必须在 finally 里：它是「流结束」的唯一信号，缺了它 SSE 连接会
             # 一直挂着（前端只能等网络层超时），所以无论上面发生什么都不许漏发。
-            try:
-                await self._extract_memories_on_finish(
-                    configured, run, tokens, reason, events, tracer
-                )
-            finally:
-                events.close()
+            #
+            # 阶段 2 起，记忆抽取不再在这里同步等待——它要调一次 Judge 模型，
+            # 会把「回复完了」与「流真的关了」拉开几十秒。抽取改为在下面
+            # `tracer.finish` 之后提交后台任务。
+            #
+            # 代价必须承认：Judge 的 token 成本无法再实时推给前端
+            # （`RunEventLog.publish` 在 close() 之后静默丢弃），用量在下次
+            # 拉取历史/刷新时体现。用「结束即结束」换「用量实时」，见
+            # docs/design/memory-stage2-spec.md §2。
+            events.close()
 
             duration_ms = elapsed_ms(start_time)
             # trace 收尾：终态 + 耗时分解（墙钟 / 自耗时 / 未打点）+ 异常堆栈 + 降级
@@ -833,6 +861,47 @@ class Service:
                 tool_calls_count,  # 本次实际调用的次数（新增）
                 reason,
                 end_reason,  # 终止诊断（与恢复依据 task_status 解耦）
+            )
+
+            # 记忆抽取：交给后台任务。run 到这里才算真正结束（阶段 2）。
+            self._submit_memory_extraction(configured, run, reason)
+
+    def _submit_memory_extraction(
+        self, configured: ConfiguredRun, run: Run, reason: str
+    ) -> None:
+        """把记忆抽取交给后台调度器。
+
+        只对 `run.completed` 抽取：取消/失败的 run 里 Agent 的输出是半截的，
+        上下文被截断更容易让 Judge 判错作用域。而抽取的意义是「长期正确」，
+        少抽一次可以从下一轮重申里补，抽错一次却会一直生效。
+
+        任何异常都吞掉——抽取失败绝不能把一个已经成功的 run 变成失败（I1）。
+        """
+        if self.memory_extractions is None or reason != "run.completed":
+            return
+        # 只有 auto 才自动抽取。manual 是「我自己记」，off 是「别替我做任何事」，
+        # 两者的共同点是：不要在用户看不到的地方再花一次模型调用。
+        if getattr(configured, "memory_mode", MODE_AUTO) != MODE_AUTO:
+            return
+        request = configured.request
+        try:
+            self.memory_extractions.submit(
+                ExtractionJob(
+                    request_id=request.request_id,
+                    user_id=request.user_id,
+                    session_id=request.session_id,
+                    workspace_id=request.workspace_id,
+                    run=run,
+                    model=configured.definition.api_model,
+                    base_url=configured.definition.base_url,
+                    api_key=configured.api_key,
+                )
+            )
+        except Exception:
+            logger.warning(
+                "memory_extraction_submit_failed request_id=%s",
+                request.request_id,
+                exc_info=True,
             )
 
     async def _inject_resume_context(
@@ -925,156 +994,6 @@ class Service:
             ),
         )
 
-    @staticmethod
-    def _build_summary_prompt(conversation: list[dict[str, str]]) -> str:
-        """构造提取记忆的 Prompt，强制 JSON 输出。"""
-        # 把对话转成文本
-        dialog_text = "\n".join(
-            f"{m['role']}: {m['content']}" for m in conversation if m.get("content")
-        )
-
-        return f"""你是一个对话总结助手。请从以下对话中提取 1-3 条关于该项目的**稳定事实**或**用户偏好**。
-
-规则：
-1. 只提取"用户明确说过的、可重复使用的事实"，不要推测。
-2. 每条不超过 50 个字（中文）。
-3. 如果对话中没有值得记忆的新信息，返回空列表。
-4. 必须返回合法的 JSON 数组，格式严格如下：
-
-示例输出：
-["后端使用 FastAPI 框架", "数据库是 SQLite，端口 8080", "用户偏好使用 uv 而非 pip"]
-
-对话内容：
-{dialog_text}
-
-现在只输出 JSON 数组，不要其他内容："""
-
-    async def _extract_memories_on_finish(
-        self,
-        configured: ConfiguredRun,
-        run: Run,
-        tokens: Tokens | None,
-        reason: str,
-        events: RunEventLog,
-        tracer: Tracer,
-    ) -> None:
-        """收尾时抽取工作区记忆，并把这次调用计入用量。
-
-        为什么不是「附带做一下」：它是一次完整的模型调用（把最近 20 条对话塞进
-        prompt），和摘要压缩同级别。以前它调用完就把 usage 丢了，成本在账本上
-        根本不存在——用量面板永远显示"只有主对话"，而账单里多了一笔。
-        现在补记在同一次运行上，并推 `usage.updated` 让前端拿到刷新后的汇总。
-        """
-        request = configured.request
-        if reason not in ("completed", "canceled"):
-            return
-        if not request.workspace_id or tokens is None:
-            return
-        try:
-            aux_tokens: Tokens | None = None
-            async with tracer.step(MEMORY, "extract_workspace_memories") as step:
-                # 目前只能和浏览器共享一个模型
-                client = AsyncOpenAI(
-                    api_key=configured.api_key,
-                    base_url=configured.definition.base_url,
-                    max_retries=2,
-                )
-                history = await self.store.get_messages(
-                    request.user_id, request.session_id
-                )
-                # 过滤 system 和 tool，只保留 user/assistant 对话
-                filtered = [
-                    m
-                    for m in history
-                    if m["role"] in ("user", "assistant") and m.get("content")
-                ]
-                if filtered:
-                    aux_tokens = await self._extract_and_save_memories(
-                        configured=configured,
-                        conversation=filtered[-20:],  # 最多取最近 20 条
-                        workspace_id=request.workspace_id,
-                        user_id=request.user_id,
-                        client=client,
-                    )
-                if aux_tokens is not None:
-                    step.metadata["tokens"] = aux_tokens.total_tokens
-                    step.metadata["prompt_tokens"] = aux_tokens.prompt_tokens
-                else:
-                    # 没上报 = 这笔支出没有计入账本。必须显式可见，
-                    # 否则「用量永远对不上」会变成一种无法归因的常态。
-                    step.metadata["tokens_unreported"] = True
-            if aux_tokens is not None:
-                refreshed = await self.usage.add_auxiliary(run, aux_tokens)
-                events.publish(
-                    Event(
-                        type="usage.updated",
-                        request_id=request.request_id,
-                        session_id=request.session_id,
-                        usage=_summary_to_session_usage(refreshed),
-                    )
-                )
-        except Exception as exc:  # 记忆抽取失败不影响运行结果
-            logger.warning("auto_memory failed: %s", exc, exc_info=True)
-
-    # 后期优化：采用结构化摘要记忆，更加准确
-    async def _extract_and_save_memories(
-        self,
-        configured: ConfiguredRun,
-        conversation: list[dict[str, str]],
-        workspace_id: str,
-        user_id: str,
-        client: AsyncOpenAI,
-    ) -> Tokens | None:
-        """调用一次模型，从对话中提取稳定事实/偏好，写入自动记忆（kind='auto'）。
-
-        返回这次调用的 token 用量（供应商没上报时返回 None）。
-
-        为什么一定要返回用量：这是**一次真实的模型调用**，和摘要压缩一样会产生
-        成本。以前它调用完就丢，成本在账本上根本不存在——"每次对话都多花一笔钱，
-        但用量面板永远是 1 次调用"。附属调用也要有账。
-        """
-        if not conversation:
-            return None
-
-        # 1. 构造 Prompt
-        prompt = self._build_summary_prompt(conversation)
-
-        try:
-            response = await client.chat.completions.create(
-                model=configured.definition.api_model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=500,  # 限制摘要长度，防止过长
-            )
-            raw = response.choices[0].message.content or ""
-            tokens = tokens_from_usage(getattr(response, "usage", None))
-            if not tokens.total_tokens:
-                # 供应商没上报：不掺估算进账本，但要留下痕迹（否则又是一笔无账支出）
-                tokens = None
-
-            # 2. 解析 JSON（带兜底）
-            memories = _parse_memory_json(raw)
-
-            if not memories:
-                logger.debug("auto_memory: no new facts extracted")
-                return tokens
-
-            # 3. 逐条写入自动记忆（UNIQUE 防重，幂等）
-            for content in memories:
-                if len(content) > 50:
-                    content = content[:50]
-                await self.memories.add(
-                    user_id=user_id,
-                    workspace_id=workspace_id,
-                    content=content,
-                    kind="auto",  # 标识为自动记忆
-                )
-
-            logger.info("auto_memory: saved %d memories", len(memories))
-            return tokens
-
-        except Exception as exc:
-            logger.warning("auto_memory extraction failed: %s", exc, exc_info=True)
-            return None
 
     async def _build_fallback_models(
         self, user_id: str, current_model_id: str, tracer: Tracer | None = None
@@ -1150,60 +1069,40 @@ def _normalize_request(request: Request) -> Request:
     request.reasoning_option_id = request.reasoning_option_id.strip()
     request.image_ids = [i.strip() for i in request.image_ids]
     request.upload_paths = [p.strip() for p in request.upload_paths]
+    # 附件路径：去空白、去空项、去重（同一文件选两次只授权一份）。
+    # 不做大小写归一：那是 attachments 模块的事，两处都做会分裂成两套规则。
+    seen: set[str] = set()
+    unique_attachments: list[str] = []
+    for path in request.attachment_paths:
+        text = path.strip()
+        if text and text not in seen:
+            seen.add(text)
+            unique_attachments.append(text)
+    request.attachment_paths = unique_attachments
+    # 工作区文件同理去重；真正的越权/存在性校验在 sandbox 层（要读文件系统）。
+    seen_workspace: set[str] = set()
+    unique_workspace: list[str] = []
+    for path in request.workspace_paths:
+        text = path.strip()
+        if text and text not in seen_workspace:
+            seen_workspace.add(text)
+            unique_workspace.append(text)
+    request.workspace_paths = unique_workspace
     return request
 
 
 def _validate_request(request: Request) -> Error | None:
     if not request.request_id or not request.user_id or not request.session_id:
         return Error("invalid_request", "requestId, userId, and sessionId are required")
-    if not request.message and not request.image_ids and not request.upload_paths:
-        return Error("invalid_request", "message, imageIds, or uploadPaths is required")
+    if (
+        not request.message
+        and not request.image_ids
+        and not request.upload_paths
+        and not request.attachment_paths
+        and not request.workspace_paths
+    ):
+        return Error(
+            "invalid_request",
+            "message, imageIds, uploadPaths, attachmentPaths, or workspacePaths is required",
+        )
     return None
-
-
-def _parse_memory_json(raw: str) -> list[str]:
-    """解析 LLM 返回的 JSON 数组，带多种兜底策略。"""
-    if not raw:
-        return []
-
-    raw = raw.strip()
-
-    # 策略 1：直接解析
-    try:
-        data = json.loads(raw)
-        if isinstance(data, list) and all(isinstance(x, str) for x in data):
-            return data
-    except json.JSONDecodeError:
-        pass
-
-    # 策略 2：提取 Markdown 代码块中的 JSON
-    code_block_match = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", raw, re.DOTALL)
-    if code_block_match:
-        try:
-            data = json.loads(code_block_match.group(1))
-            if isinstance(data, list) and all(isinstance(x, str) for x in data):
-                return data
-        except json.JSONDecodeError:
-            pass
-
-    # 策略 3：找第一个 '[' 到最后一个 ']' 之间的内容
-    start = raw.find("[")
-    end = raw.rfind("]")
-    if start != -1 and end != -1 and end > start:
-        try:
-            data = json.loads(raw[start : end + 1])
-            if isinstance(data, list) and all(isinstance(x, str) for x in data):
-                return data
-        except json.JSONDecodeError:
-            pass
-
-    # 策略 4：用正则提取引号之间的字符串（最宽松的兜底；兼容 ASCII 与中文引号）
-    strings = re.findall(r'["“]([^"”]+)["”]', raw)
-    if strings:
-        # 过滤单字符噪音（如 "a"），但保留 2+ 字符的短事实（如 "偏好A"）
-        valid = [s for s in strings if len(s) >= 2]
-        return valid[:3]  # 最多取 3 条
-
-    # 全部失败，返回空
-    logger.warning("auto_memory: failed to parse JSON from: %s", raw[:200])
-    return []

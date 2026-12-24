@@ -2,7 +2,7 @@ import { session, type BrowserWindow, type Session } from "electron";
 
 import { BrowserControl, type AcquireResult } from "./browser-control";
 import { BrowserController, type SnapshotResult } from "./browser-controller";
-import { BrowserTab } from "./browser-tab";
+import { BrowserTab, normalizeUrl } from "./browser-tab";
 import { SnapshotError, SnapshotStore } from "./browser-snapshot";
 import type { BrowserBounds, BrowserState, BrowserTabState } from "./types";
 
@@ -84,6 +84,66 @@ export class BrowserManager {
    */
   open(url = "https://example.com", activate = true): BrowserTabState | null {
     if (this.disposed || this.win.isDestroyed()) return null;
+    const tab = this.createTab(activate);
+    void tab.navigate(url).catch(() => {
+      // 具体原因由 did-fail-load 落到 lastError 上，这里只吞掉 rejection。
+    });
+    return tab.snapshot;
+  }
+
+  /**
+   * Agent 专用导航：允许主动请求展开面板，并在没有活动标签页时自己建一个。
+   *
+   * 与 `navigate()`（用户 IPC 那条）刻意分开：用户那条的语义是「在当前页跳转」，
+   * 没有标签页就该失败——地址栏就在用户眼前，凭空建页反而莫名其妙。
+   * Agent 这条要能冷启动：面板关着、零标签页时也得把事做完。
+   *
+   * 顺序不能反：**先建标签页 → 再请求展开 → 最后导航**。
+   * 若先请求展开，React 可能先挂载面板、按「没有标签页」补一个空白页；
+   * 若用 `open()` + `navigate()` 组合，同一个 URL 会被导航两次，
+   * 第一次的快照全部作废，模型会拿到一份刚生成就过期的 observation。
+   */
+  async navigateForAgent(rawUrl: string): Promise<BrowserTabState> {
+    if (this.disposed || this.win.isDestroyed()) {
+      throw new Error("浏览器窗口已关闭");
+    }
+    // 先过协议白名单：非法地址不建标签页、不展开面板，直接失败。
+    normalizeUrl(rawUrl);
+
+    let tab = this.activeTab();
+    if (!tab) {
+      // activeTabId 理论上总是指向存活标签页；这里兜「引用悬空」的极端情况，
+      // 避免明明有标签页却又新建一个。
+      const fallback = this.tabs.keys().next().value;
+      if (fallback) this.activate(fallback);
+      tab = this.activeTab();
+    }
+    if (!tab) tab = this.createTab(true);
+
+    this.requestPanelOpen();
+    return tab.navigate(rawUrl);
+  }
+
+  /**
+   * 请求渲染进程展开浏览器面板。
+   *
+   * 单向、幂等、不改状态：面板显隐的唯一真相源在 React（用户也可能随时手动收起），
+   * 主进程若自己也记一份「是否打开」，两边迟早不一致。
+   * 这里**不**调用 `userTakeover()`：展开面板是 Agent 自己的动作，若算成「用户动手」，
+   * 它下一步的写操作会立刻被自己挤掉控制权。
+   */
+  requestPanelOpen(): void {
+    if (this.disposed || this.win.isDestroyed() || this.win.webContents.isDestroyed()) return;
+    this.win.webContents.send("browser:open-request");
+  }
+
+  /**
+   * 新建标签页并挂到窗口上，**不发起导航**。
+   *
+   * 抽出来是因为导航时机有两种：`open()` 立刻导航；Agent 冷启动时先建页、
+   * 请求展开面板、再导航（顺序见 `navigateForAgent`）。
+   */
+  private createTab(activate: boolean): BrowserTab {
     this.tabSeq += 1;
     const tabId = `tab_${this.tabSeq}`;
     const tab = new BrowserTab(
@@ -110,11 +170,7 @@ export class BrowserManager {
     this.applyBounds();
     this.syncVisibility();
     this.scheduleNotify();
-
-    void tab.navigate(url).catch(() => {
-      // 具体原因由 did-fail-load 落到 lastError 上，这里只吞掉 rejection。
-    });
-    return tab.snapshot;
+    return tab;
   }
 
   close(tabId: string): void {
@@ -288,7 +344,7 @@ export class BrowserManager {
     if (!tab) {
       throw new SnapshotError(
         "no_active_tab",
-        "当前没有打开的标签页：请让用户在浏览器面板里打开一个页面后再操作",
+        "当前没有打开的标签页：重新调用 browser_open_url 打开目标页面即可（会自动创建标签页）",
       );
     }
     return tab;

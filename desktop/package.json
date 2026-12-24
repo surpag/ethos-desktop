@@ -8,7 +8,8 @@
     "build": "tsc -p tsconfig.json",
     "build:web": "node scripts/build-web.mjs",
     "start": "npm run build && node scripts/start.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "smoke:agent-open": "npm run build && electron scripts/spikes/agent-open-smoke.cjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

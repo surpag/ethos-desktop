@@ -29,11 +29,14 @@ _PLAN_UPDATE_TOOL = {
         "name": "plan_update",
         "description": (
             "维护当前任务的执行计划。任务超过 3 步时先用 mode=set 提交完整计划，"
-            "之后每推进一步用 mode=update 只更新变化的项。\n"
+            "之后**每完成一步就立刻**用 mode=update 只更新变化的项（刚做完的标 done、"
+            "下一步标 in_progress）——不要等到最后一次性打勾，用户靠它看进度。\n"
             "把某一项标为 done 时**必须**带 evidence，说明「什么能证明这一步做完了」："
-            "改了文件就给 {\"path\":\"相对路径\"}，跑通了命令就给 {\"expect_exit_code\":0}。"
-            "不需要填 tool_call_ids——服务端会自己在本轮真实的工具调用里找对应记录并核对，"
-            "找不到就拒绝这次更新（failures 里会列出本轮已成功的调用供你修正）。"
+            "改了文件给 {\"path\":\"相对路径\"}，跑通了命令给 {\"expect_exit_code\":0}，"
+            "只执行过某个动作（读文件/打开网页/查状态）给 {\"tool\":\"工具名\"}。"
+            "不需要填 tool_call_ids——服务端会自己在本轮真实的工具调用里找对应记录并核对。\n"
+            "证据核不过的项会被退回原状态，**其余项照常生效**（结果里的 rejected 说明"
+            "哪一项为什么没过，改完再提交那一项即可）。"
             "没做成的项请标 blocked 并说明原因，不要为了好看标 done。"
         ),
         "parameters": {
@@ -71,6 +74,14 @@ _PLAN_UPDATE_TOOL = {
                                         "type": "integer",
                                         "description": "命令类证据：期望的退出码（通常 0）",
                                     },
+                                    "tool": {
+                                        "type": "string",
+                                        "description": (
+                                            "动作类证据：本轮成功执行过的工具名"
+                                            "（如 browser_open_url / sandbox_read_file）。"
+                                            "适用于没有文件改动、也没有命令退出码的步骤"
+                                        ),
+                                    },
                                     "tool_call_ids": {
                                         "type": "array",
                                         "items": {"type": "string"},
@@ -100,7 +111,7 @@ def _error(message: str, failures: list[str] | None = None, kind: str = "verific
     if failures:
         payload["failures"] = failures
         payload["suggestion"] = (
-            "请按上面每条原因修正后重新提交：evidence 用 path 或 expect_exit_code 声明"
+            "请按上面每条原因修正后重新提交：evidence 用 path / expect_exit_code / tool 声明"
             "「什么算做完」，服务端会在本轮已成功的调用里自己找对应记录；"
             "还没做成的项请标 in_progress 或 blocked，不要标 done。"
         )
@@ -144,6 +155,7 @@ class PlanToolSet:
 
         mode = str(arguments.get("mode") or "").strip()
         items = arguments.get("items") or []
+        revision_before = plan.revision
         ok, failures, summary = plan.apply(mode, items)
         if not ok:
             logger.info(
@@ -155,34 +167,51 @@ class PlanToolSet:
             )
             return _error("计划更新被拒绝", failures)
 
-        # 落库失败不该让模型的重试循环卡在这里：内存态与事件已经是对的，
-        # 代价只是「刷新后看不到这一版」。但必须留下痕迹。
-        try:
-            await self._store.save(
-                plan.user_id, plan.session_id, plan.request_id, plan.revision, [
-                    item.to_dict() for item in plan.items
-                ]
-            )
-        except Exception:
-            logger.exception(
-                "plan_save_failed request_id=%s revision=%d",
+        # 幂等重复提交（状态本来就一样）：不落库、不广播——一次没有变化的写
+        # 只会在界面上制造一次无意义的闪烁。
+        if plan.revision != revision_before:
+            # 落库失败不该让模型的重试循环卡在这里：内存态与事件已经是对的，
+            # 代价只是「刷新后看不到这一版」。但必须留下痕迹。
+            try:
+                await self._store.save(
+                    plan.user_id, plan.session_id, plan.request_id, plan.revision, [
+                        item.to_dict() for item in plan.items
+                    ]
+                )
+            except Exception:
+                logger.exception(
+                    "plan_save_failed request_id=%s revision=%d",
+                    plan.request_id,
+                    plan.revision,
+                )
+
+            self._emit(plan)
+
+        payload: dict = {
+            "ok": True,
+            "revision": plan.revision,
+            "progress": summary,
+            "items": [
+                {"id": item.id, "status": item.status, "verified": item.verified}
+                for item in plan.items
+            ],
+        }
+        if failures:
+            # 部分生效：状态推进已经落地，但标 done 的那几项没通过证据核验。
+            # 必须显式列出被退回的项——否则模型会以为整批成功，界面却少打了几个勾。
+            logger.info(
+                "plan_update_partial request_id=%s mode=%s rejected=%d first=%s",
                 plan.request_id,
-                plan.revision,
+                mode,
+                len(failures),
+                failures[0][:160] if failures else "-",
             )
-
-        self._emit(plan)
-
-        return json.dumps(
-            {
-                "ok": True,
-                "progress": summary,
-                "items": [
-                    {"id": item.id, "status": item.status, "verified": item.verified}
-                    for item in plan.items
-                ],
-            },
-            ensure_ascii=False,
-        )
+            payload["rejected"] = failures
+            payload["suggestion"] = (
+                "上面这些项没有被接受（其余状态已生效）：请补上能核对的 evidence 后"
+                "只重发这几项；确实没做完的请标 in_progress 或 blocked。"
+            )
+        return json.dumps(payload, ensure_ascii=False)
 
     def _emit(self, plan) -> None:
         """把最新快照推给前端。发射失败（队列已关闭等）不影响工具语义。"""

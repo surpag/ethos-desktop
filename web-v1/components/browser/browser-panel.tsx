@@ -3,6 +3,8 @@
 import { MonitorX } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 
+import type { BrowserState } from "@/lib/browser/bridge";
+import { shouldCreateDefaultTab } from "@/lib/browser/panel-init";
 import { useBrowser } from "@/lib/browser/use-browser";
 
 import { BrowserTabs } from "./browser-tabs";
@@ -37,9 +39,22 @@ export function BrowserPanel({
 
   // 首次打开自动开一个标签页：用户点一下图标就应该看到网页，
   // 而不是先看到空白页面再去找「+」。
+  //
+  // 判断依据必须是主进程**刚返回**的状态，而不是 `state` 这份推送副本：
+  // Agent 可能在同一时刻建好了目标标签页，`browser:state` 还在路上。
+  // 按旧副本判断（tabs 仍是 0）会额外补一个空白页，用户会看到两个标签页。
   useEffect(() => {
     if (!open || !available || !ready) return;
-    if (state.tabs.length === 0) void call("tabs.open");
+    let cancelled = false;
+    void (async () => {
+      const fresh = (await call("state")) as BrowserState | null;
+      if (cancelled) return;
+      if (shouldCreateDefaultTab(fresh)) await call("tabs.open");
+    })();
+    return () => {
+      // 面板在请求返回前就被关掉/切走：不要再补标签页。
+      cancelled = true;
+    };
   }, [open, available, ready, state.tabs.length, call]);
 
   /**

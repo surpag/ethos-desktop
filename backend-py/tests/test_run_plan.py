@@ -18,6 +18,7 @@ from edith_backend.internal.agentrun.run_plan import (
     STATUS_BLOCKED,
     STATUS_DONE,
     STATUS_IN_PROGRESS,
+    STATUS_PENDING,
     RunPlan,
     RunPlanRegistry,
     resolve_evidence,
@@ -158,6 +159,100 @@ def test_exit_code_mismatch_lists_actual_codes() -> None:
     assert any("退出码为 0" in reason and "[1]" in reason for reason in failures)
 
 
+def test_run_shell_success_resolves_exit_code_evidence() -> None:
+    """真实场景（C3 #11）：run_shell 成功执行 unittest 返回 {"exitCode":0}。
+
+    run_shell 与 sandbox_run_command 共用同一执行实现，命令证据必须同等识别。
+    """
+    facts = [
+        _fact(
+            "c1",
+            name="run_shell",
+            arguments='{"command":"python -m unittest demo_a demo_b -v"}',
+            result='{"exitCode": 0, "stdout": "", "stderr": "... OK"}',
+        )
+    ]
+    resolved, failures = resolve_evidence({"expect_exit_code": 0}, facts)
+    assert failures == []
+    assert resolved == {"tool_call_ids": ["c1"], "expect_exit_code": 0}
+
+
+def test_run_shell_nonzero_exit_is_not_successful() -> None:
+    """run_shell 非零退出与 sandbox_run_command 一样不能作为成功证据。"""
+    facts = [
+        _fact(
+            "c1",
+            name="run_shell",
+            arguments='{"command":"python -m unittest demo_a demo_b -v"}',
+            result='{"exitCode": 1, "stderr": "FAILED"}',
+        )
+    ]
+    for evidence in ({"expect_exit_code": 0}, {"tool": "run_shell"}):
+        resolved, failures = resolve_evidence(evidence, facts)
+        assert resolved is None, evidence
+        assert failures, evidence
+
+
+def test_mixed_command_tools_are_recognized_together() -> None:
+    facts = [
+        _fact("c1", name="run_shell", result='{"exitCode": 0}'),
+        _fact("c2", name="sandbox_run_command", result='{"exitCode": 0}'),
+    ]
+    resolved, failures = resolve_evidence({"expect_exit_code": 0}, facts)
+    assert failures == []
+    assert resolved["tool_call_ids"] == ["c1", "c2"]
+
+    # 一条失败（非零退出）不影响另一条成功证据被识别
+    mixed = [
+        _fact("c1", name="run_shell", result='{"exitCode": 0}'),
+        _fact("c2", name="sandbox_run_command", result='{"exitCode": 1}'),
+    ]
+    resolved, failures = resolve_evidence({"expect_exit_code": 0}, mixed)
+    assert failures == []
+    assert resolved["tool_call_ids"] == ["c1"]
+
+    # 诊断信息同时列出两种命令工具及其退出码
+    _, failures = resolve_evidence({"expect_exit_code": 2}, mixed)
+    message = next((r for r in failures if "退出码为 2" in r), "")
+    assert "run_shell" in message and "exitCode=0" in message
+    assert "sandbox_run_command" in message and "exitCode=1" in message
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "{}",
+        '{"exitCode": null}',
+        '{"exitCode": "0"}',
+        '{"exitCode": true}',
+        "not-json",
+        '{"jobId": "j1", "status": "running"}',  # run_shell 后台启动：无退出码
+    ],
+)
+@pytest.mark.parametrize("name", ["run_shell", "sandbox_run_command"])
+def test_missing_or_unparseable_exit_code_is_not_success(name: str, result: str) -> None:
+    """退出码缺失 / 无法解析 ≠ 退出码 0：不得默认成功。"""
+    facts = [_fact("c1", name=name, result=result)]
+    for evidence in ({"expect_exit_code": 0}, {"tool": name}):
+        resolved, failures = resolve_evidence(evidence, facts)
+        assert resolved is None, (name, result, evidence)
+        assert failures, (name, result, evidence)
+
+
+def test_no_command_record_cannot_fake_exit_code_evidence() -> None:
+    facts = [
+        _fact(
+            "c1",
+            name="sandbox_read_file",
+            arguments='{"path":"demo_a.py"}',
+            result='{"content":"MESSAGE = \\"hello\\""}',
+        )
+    ]
+    resolved, failures = resolve_evidence({"expect_exit_code": 0}, facts)
+    assert resolved is None
+    assert any("没有找到退出码为 0" in reason for reason in failures)
+
+
 def test_explicit_call_ids_are_still_honoured() -> None:
     """可选字段：给了就必须对得上（防止模型照抄一个不存在的 id 蒙混）。"""
     facts = [_fact("c1", arguments='{"path":"src/a.py"}')]
@@ -177,6 +272,36 @@ def test_vague_evidence_is_rejected() -> None:
     assert any("太空泛" in reason for reason in failures)
 
 
+def test_tool_evidence_resolves_action_step() -> None:
+    """只读 / 浏览器类步骤既不改文件也没有退出码，只能主张「这个动作确实执行过」。
+
+    没有这一类，这些项在结构上永远标不成 done，只能一直挂 in_progress。
+    """
+    facts = [
+        _fact("c1", name="browser_open_url", arguments='{"url":"https://example.com"}')
+    ]
+    resolved, failures = resolve_evidence({"tool": "browser_open_url"}, facts)
+    assert failures == []
+    assert resolved == {"tool_call_ids": ["c1"], "tool": "browser_open_url"}
+
+
+def test_tool_evidence_requires_the_tool_to_have_run() -> None:
+    _, failures = resolve_evidence({"tool": "browser_open_url"}, [_fact("c1")])
+    assert any("没有成功执行过工具 browser_open_url" in reason for reason in failures)
+
+
+def test_tool_evidence_ignores_failed_calls() -> None:
+    facts = [
+        _fact(
+            "c1",
+            name="browser_open_url",
+            result='{"error":"页面打不开","kind":"command_error","retryable":true}',
+        )
+    ]
+    _, failures = resolve_evidence({"tool": "browser_open_url"}, facts)
+    assert failures
+
+
 def test_rejection_lists_available_calls_for_self_correction() -> None:
     """拒绝信息必须回到模型能理解的语言（它知道自己写过哪个路径）。"""
     facts = [_fact("c1", arguments='{"path":"src/other.py"}')]
@@ -187,9 +312,15 @@ def test_rejection_lists_available_calls_for_self_correction() -> None:
 # ── 状态机 ────────────────────────────────────────────────────────────
 
 
-def test_set_plan_with_done_item_but_no_evidence_is_rejected() -> None:
+def test_bad_evidence_only_rolls_back_that_item() -> None:
+    """证据不过只退这一项：计划仍然落地，其余状态照常生效。
+
+    历史成因：整批拒绝时，「上一步 done 的证据写错」会连带丢掉「下一步 in_progress」，
+    真实 run 里界面因此长期停在第一步（24% 的更新属于这种情况）。
+    回退后的状态是 pending 而不是 blocked——「没被证明」不等于「判定做不成」。
+    """
     plan = _plan()
-    ok, failures, _ = plan.apply(
+    ok, failures, summary = plan.apply(
         MODE_SET,
         [
             {"id": "1", "title": "读规格", "status": STATUS_DONE},
@@ -197,10 +328,41 @@ def test_set_plan_with_done_item_but_no_evidence_is_rejected() -> None:
             {"id": "3", "title": "跑测试", "status": "pending"},
         ],
     )
-    # 第 1 项标了 done 却没给证据 → 整批拒绝，计划保持为空
-    assert ok is False
+    assert ok is True, "结构合法就必须落地：一条证据失败不该让整份计划消失"
     assert any("没有 evidence" in reason for reason in failures)
-    assert plan.items == [] and plan.revision == 0
+    assert [item.status for item in plan.items] == [
+        STATUS_PENDING,
+        STATUS_IN_PROGRESS,
+        STATUS_PENDING,
+    ]
+    assert plan.items[0].verified is None
+    assert summary["in_progress"] == 1
+
+
+def test_partial_update_keeps_the_step_advance() -> None:
+    """真实失败模式：同一批里「上一步 done（证据错）+ 下一步 in_progress」。
+
+    旧行为整批丢弃，于是「下一步已开始」这个事实永远不落地——界面停在第一步。
+    """
+    plan = _plan([])
+    plan.apply(
+        MODE_SET,
+        [
+            {"id": "1", "title": "调查", "status": STATUS_IN_PROGRESS},
+            {"id": "2", "title": "实现", "status": STATUS_PENDING},
+        ],
+    )
+    ok, failures, _ = plan.apply(
+        MODE_UPDATE,
+        [
+            {"id": "1", "status": STATUS_DONE, "evidence": {"path": "src/ghost.py"}},
+            {"id": "2", "status": STATUS_IN_PROGRESS},
+        ],
+    )
+    assert ok is True
+    assert failures
+    assert plan.items[0].status == STATUS_IN_PROGRESS  # 退回原状态，不是 done
+    assert plan.items[1].status == STATUS_IN_PROGRESS  # 合法的推进保留
 
 
 def test_set_plan_without_done_succeeds() -> None:
@@ -221,10 +383,13 @@ def test_set_plan_without_done_succeeds() -> None:
 def test_done_requires_evidence_and_verifies() -> None:
     facts = [_fact("c1")]
     plan = _plan(facts)
-    rejected, reasons, _ = plan.apply(
+    ok, reasons, _ = plan.apply(
         MODE_SET, [{"id": "1", "title": "写文件", "status": STATUS_DONE}]
     )
-    assert rejected is False and reasons
+    # 计划落地了，但这一项不能打勾：没证据的 done 退到 pending
+    assert ok is True and reasons
+    assert plan.items[0].status == STATUS_PENDING
+    assert plan.items[0].verified is None
 
     ok, failures, summary = plan.apply(
         MODE_SET,
@@ -242,8 +407,8 @@ def test_done_requires_evidence_and_verifies() -> None:
     assert plan.items[0].verified is True
 
 
-def test_invalid_evidence_keeps_previous_plan_untouched() -> None:
-    """整批拒绝、不部分生效：否则计划与现实错位，比拒绝更难排查。"""
+def test_update_with_no_effective_change_is_not_applied() -> None:
+    """一项都没变时仍算「没生效」：不升 revision、不广播，避免界面为无效更新闪一下。"""
     plan = _plan([])
     plan.apply(
         MODE_SET,

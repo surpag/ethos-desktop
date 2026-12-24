@@ -20,7 +20,9 @@ _STATEMENTS = [
         timezone TEXT NOT NULL DEFAULT '',
         git_author_name TEXT NOT NULL DEFAULT '',
         git_author_email TEXT NOT NULL DEFAULT '',
-        permission_level TEXT NOT NULL DEFAULT 'full'
+        permission_level TEXT NOT NULL DEFAULT 'full',
+        memory_mode TEXT NOT NULL DEFAULT 'auto',
+        memory_budget_chars INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS user_providers (
         user_id TEXT NOT NULL,
@@ -81,6 +83,18 @@ async def _migrate(db: aiosqlite.Connection) -> None:
         # 否则一次升级会把所有人的写入静默关掉（也把他们的定时任务一起降权）。
         await db.execute(
             "ALTER TABLE user_agents ADD COLUMN permission_level TEXT NOT NULL DEFAULT 'full'"
+        )
+    if "memory_mode" not in columns:
+        # 同上：补列之前的行为是「自动抽取 + 自动注入」，所以默认 'auto'。
+        # 若默认成 'manual' 或 'off'，升级当天所有人的记忆功能会静默消失。
+        await db.execute(
+            "ALTER TABLE user_agents ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'auto'"
+        )
+    if "memory_budget_chars" not in columns:
+        # 0 = 未配置，用内置默认（2400 字符）。存 0 而不是写死 2400，
+        # 是为了让「默认值将来调整」只改一处代码，不用改所有用户的行。
+        await db.execute(
+            "ALTER TABLE user_agents ADD COLUMN memory_budget_chars INTEGER NOT NULL DEFAULT 0"
         )
 
     # `user_channel_bindings`（外部渠道账号 → 用户）随渠道绑定功能一起删除。

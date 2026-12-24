@@ -67,7 +67,7 @@
 | `_validate_input(input_, require_header_values)` | `mcp.py` | MCP 输入安全校验（名称、transport 白名单、URL 协议与本地地址、header 名/去重/必填值）。 |
 | `HTTP` | `http.py` | 用户设置 + 供应商密钥的 HTTP 边界；`_write_settings` 组装响应（默认模型兜底 `default_model_id or self.default_model_id`）。 |
 | `build_mcp_router(mcp) -> APIRouter` | `mcp_http.py` | MCP 管理路由；`_server_response` 将内部 `MCPServer` 转为对外 `MCPServerResponse`（header 只给 `has_value`）。 |
-| `MCPRuntime.open_tools(user_id) -> MCPToolContext` | `mcp_runtime.py` | 列出启用服务并逐个连接注册工具；单服务失败跳过（降级）。 |
+| `MCPRuntime.open_tools(user_id) -> MCPToolContext` | `mcp_runtime.py` | 列出启用服务并逐个连接注册工具；单服务失败跳过（降级）。header 里的 `{{ETHOS_GITHUB_TOKEN}}` 在连接时替换成「设置 → Git 仓库」的 PAT。 |
 | `MCPToolContext` | `mcp_runtime.py` | 本次运行的工具集合：`has_tools` / `has(name)` / `tool_definitions()` / `execute(name, arguments)` / `close()`。 |
 | `_toolset_name(server)` | `mcp_runtime.py` | 生成工具集前缀（服务名小写清洗 + 8 位短 id），工具重命名为 `{toolset}__{tool}` 避免冲突。 |
 
@@ -157,7 +157,7 @@ models/http.py: GET /internal/available-models ──▶ providers.list_statuses
 | `Providers.list_statuses` | `models/http.py:42` | `/internal/available-models` 过滤可用模型。 |
 | `MCPRuntime.open_tools` | `agentrun/configuration.py:116` | 本次运行的 MCP 工具上下文。 |
 | `MCP.*`（list/create/update/delete） | `mcp_http.build_mcp_router` | HTTP 管理接口的后端服务。 |
-| `new_module(db, DEFAULT_MODEL_ID)` | `main.py:59` | 组合根装配；随后 `users.http.router`、`build_mcp_router(users.mcp)` 注册路由，`MCPRuntime(users.mcp)` 供 agentrun 使用。 |
+| `new_module(db, DEFAULT_MODEL_ID)` | `main.py:59` | 组合根装配；随后 `users.http.router`、`build_mcp_router(users.mcp)` 注册路由，`MCPRuntime(users.mcp, users.git_credentials.load_token)` 供 agentrun 使用。 |
 
 ## 第四部分：模块内容扩展说明
 

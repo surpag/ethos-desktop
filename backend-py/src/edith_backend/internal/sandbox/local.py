@@ -25,7 +25,9 @@ warning。
 from __future__ import annotations
 
 import asyncio
+import difflib
 import errno
+import fnmatch
 import locale
 import logging
 import os
@@ -35,15 +37,21 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ...config import data_root
 from .. import isolation
+from ..fslinks import _is_link
+from ..isolation.backends import asrt as asrt_backend
 from ..skills.types import SKILLS_PATH
-from ..workspace.context import BindingState, WorkspaceContext, WorkspaceUnavailableError
+from ..tools import bump_tool_trace, record_tool_trace
+from ..workspace.context import WorkspaceContext, WorkspaceUnavailableError
 from ..workspace.layout import WORKSPACE
+from . import asrt_session
+from . import jobs as job_registry
 from . import processes as process_registry
 from .types import FileType
 
@@ -106,6 +114,150 @@ class LocalEntryInfo:
     path: str
     type: FileType
     size: int = 0
+
+
+# 单次局部编辑返回的 diff 上限。结果会进入模型上下文，而模型的判断依据是
+# 「改的是不是我想改的那几行」——整篇回显等于把节省下来的成本又还回去。
+MAX_EDIT_DIFF_LINES = 80
+MAX_EDIT_DIFF_CHARS = 4000
+
+
+class EditMatchError(Exception):
+    """`old_string` 没能唯一确定要改的位置。
+
+    这是**业务结果**而不是系统故障：模型改一下 `old_string` 就能重试，
+    所以带着 `code` / `match_count` 回去让它自己判断，而不是抛一个栈。
+    """
+
+    NOT_FOUND = "OLD_STRING_NOT_FOUND"
+    MULTIPLE = "MULTIPLE_MATCHES"
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        match_count: int = 0,
+        index: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.match_count = match_count
+        # 批量编辑时指向失败的那一条（0-based）。模型据此知道是第几个改动块
+        # 写错了，而不是把整组重发一遍。
+        self.index = index
+
+
+@dataclass
+class EditOutcome:
+    """局部编辑的事实：改了几处、改了哪几行。
+
+    `diff` 只保留改动附近的上下文行，调用方原样回给模型——它需要的是
+    「落点对不对」，不是「文件现在长什么样」。
+    """
+
+    replacements: int
+    diff: str
+    matched_by: str = "exact"  # exact / eol-normalized
+    before_bytes: int = 0
+    after_bytes: int = 0
+
+
+#: 搜索的硬上限。目录搜索最容易失控——工作区里 `node_modules` 动辄几万文件，
+#: 没有上限的 `grep -rn` 会让一次工具调用变成分钟级、几千行结果撑爆上下文。
+MAX_SEARCH_FILES = 2000
+MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+MAX_SEARCH_MATCHES = 200
+MAX_SEARCH_LINE_CHARS = 300
+
+#: 默认不进搜索的目录。与 ripgrep / Cyrene 的默认一致：
+#: 依赖与构建产物里的匹配，对「这段代码在哪」几乎全是噪声。
+SEARCH_SKIP_DIRS = {
+    "node_modules", ".git", ".svn", "dist", "build", "out",
+    ".next", ".nuxt", "target", "__pycache__", ".venv", "venv",
+    ".idea", ".vscode", "coverage", ".cache",
+}
+
+
+@dataclass
+class SearchHit:
+    """一条命中：哪个文件、第几行、那行是什么。"""
+
+    path: str
+    line: int
+    text: str
+
+
+@dataclass
+class SearchOutcome:
+    hits: list[SearchHit]
+    files_scanned: int = 0
+    files_skipped: int = 0
+    truncated: bool = False
+
+
+def _unified_diff(before: str, after: str, path: str) -> str:
+    """改动附近的统一 diff，行数与字符数都设上限。
+
+    为什么要截断：这段文本会进入模型上下文。把整篇文件回显给它，等于把
+    `edit` 省下来的 token 又还回去——而模型真正需要的只是「改的是这几行吗」。
+    """
+    lines = list(
+        difflib.unified_diff(
+            before.splitlines(),
+            after.splitlines(),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            n=3,
+            lineterm="",
+        )
+    )
+    if not lines:
+        return ""
+    if len(lines) > MAX_EDIT_DIFF_LINES:
+        lines = [
+            *lines[:MAX_EDIT_DIFF_LINES],
+            f"… diff 已截断（共 {len(lines)} 行）",
+        ]
+    text = "\n".join(lines)
+    if len(text) > MAX_EDIT_DIFF_CHARS:
+        text = text[:MAX_EDIT_DIFF_CHARS] + "…（截断）"
+    return text
+
+
+def _iter_search_files(root: Path, glob_pattern: str | None) -> Iterator[Path]:
+    """展开待搜索的文件，边遍历边裁剪。
+
+    用 `os.walk` 而不是 `Path.rglob`：需要在进入子目录**之前**就砍掉
+    `node_modules` 这类目录。rglob 会先整个遍历完再筛，光 stat 就够慢。
+
+    junction / 符号链接目录一律不进入：工作区的 `node_modules` 常是指向宿主的
+    目录联接，跟进去等于把整块宿主磁盘当成搜索范围。
+
+    **文件符号链接同样跳过**。挡了目录联接不等于挡了文件链接：`_sb.resolve()`
+    只校验**入口**路径，管不到遍历中途遇到的链接。一个指向
+    `%USERPROFILE%\\.ssh\\id_rsa` 的文件链接会把工作区外的内容读进搜索结果——
+    这是数据外泄，不是性能问题。
+    """
+    if root.is_file():
+        yield root
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        kept: list[str] = []
+        for name in dirnames:
+            if name.lower() in SEARCH_SKIP_DIRS or name.startswith("."):
+                continue
+            if _is_link(Path(dirpath) / name):
+                continue
+            kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            if glob_pattern and not fnmatch.fnmatch(name, glob_pattern):
+                continue
+            candidate = Path(dirpath) / name
+            if _is_link(candidate):
+                continue
+            yield candidate
 
 
 @dataclass
@@ -257,21 +409,6 @@ def _relative_or_none(path: Path, root: Path) -> Path | None:
         return path.relative_to(root)
     except ValueError:
         return None
-
-
-def _is_link(path: Path) -> bool:
-    """判断是不是目录联接 / 符号链接。
-
-    `Path.is_symlink()` 对 Windows junction 返回 False（junction 是 reparse point，
-    不是 symlink），所以还要看 stat 的 FILE_ATTRIBUTE_REPARSE_POINT 位。
-    """
-    try:
-        if path.is_symlink():
-            return True
-        attrs = getattr(path.lstat(), "st_file_attributes", 0)
-        return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
-    except OSError:
-        return False
 
 
 def _make_link(link: Path, target: Path) -> bool:
@@ -574,6 +711,11 @@ class LocalSandbox:
             self._user_id, self._session_id, self.sandbox_id
         )
 
+    @property
+    def process_owner(self) -> process_registry.Owner:
+        """归属键的公开入口：工具层要用它按 pid 找回 Job（`shell_job`）。"""
+        return self._process_owner
+
     # ---- 生命周期 ----
 
     @classmethod
@@ -637,6 +779,8 @@ class LocalSandbox:
         "结束这个沙箱"必须指向会话，而不是某一次工具调用拿到的那个对象。
         """
         process_registry.release(self._process_owner)
+        # 长驻 ASRT 会话也是本会话的进程资源（持有 srt-win session / ACE），一并结束
+        await asrt_session.close_owner(self._process_owner)
 
     # ---- 路径 ----
 
@@ -814,6 +958,34 @@ class LocalSandbox:
             return self._contextual_workspace_dir(workspace_id)
         return self._volume_copy_dir(workspace_id)
 
+    def bound_workspace_root(self) -> str | None:
+        """引用型工作区（`{id}` 是个联接）的真实根；托管型返回 None。
+
+        为什么要显式交给策略层：`build_policy` 用「cwd 是否落在 workspace-volumes
+        下」推断可写范围，而引用型工作区的 cwd 一旦 `resolve()` 就会跳到用户目录，
+        这个判断随之失效——结果是模型在 shell 里改自己的项目被沙箱拒绝，而文件
+        工具（宿主进程）却能改同一份文件。同一份文件两种结论，排查起来只会怀疑
+        权限配置写错了。
+
+        这里不调 `_ensure_workspace_mount()`：判断"是不是联接"不需要先自检挂载，
+        而多一次可能抛错的调用会让 run_command 多一个与本次执行无关的失败点。
+        """
+        context = self._context
+        if context is None or not context.workspace_id:
+            return None
+        try:
+            link = (data_root() / "workspace-volumes").resolve() / _safe_segment(
+                context.workspace_id
+            )
+        except (OSError, ValueError):
+            return None
+        if not _is_link(link):
+            return None
+        try:
+            return str(link.resolve())
+        except OSError:
+            return None
+
     def _volume_copy_dir(self, workspace_id: str) -> Path:
         """未绑定态的权威副本目录：`workspace-volumes/{id}`，**按需创建**。
 
@@ -826,21 +998,16 @@ class LocalSandbox:
         return volume.resolve()
 
     def _contextual_workspace_dir(self, workspace_id: str) -> Path:
-        """按本次执行的工作区上下文决定权威根。
+        """本次执行的权威工作区根：`workspace-volumes/{id}`。
 
-        | 状态 | 落点 | 是否创建 |
-        | --- | --- | --- |
-        | `UNBOUND` | `workspace-volumes/{id}` | 按需创建（同改造前） |
-        | `BOUND_READY` | 绑定目录 `local_root` | **不创建** |
-        | missing / denied / offline | 抛 `WorkspaceUnavailableError` | 不创建 |
+        落点只有一种，剩下的分歧只是「这个目录现在能不能用」：
 
-        **异常态绝不回退到 Volume**：一旦回退，用户读到的是旧副本，而且没有任何
-        信号说明"这不是你绑定的目录"——那正是 P0-2 要消灭的静默切换。
+        - `executable`（ready / not_created）→ 按需创建后返回；
+        - 非目录 / 无权限 / 离线 → 抛 `WorkspaceUnavailableError`。
 
-        **绑定态不创建**：权威根由用户提供，执行链只是使用者。目录被改名后
-        如果在这里 mkdir，就会在原路径造出一个空目录（`LocalFiles.write` 与
-        `LocalCommands.run` 都会对"解析出来的父目录"mkdir），用户把原目录
-        恢复回来时会看到两份内容不同。
+        **异常态绝不回退到别的目录**：回退会让 Agent 读写另一个位置，而没有任何
+        信号说明「这里不是你看到的那个工作区」。目录名只是一个字符串，
+        内容错了没人会发现。
         """
         context = self._context
         if context is None:  # pragma: no cover - 由 _workspace_volume_dir 保证
@@ -857,40 +1024,8 @@ class LocalSandbox:
         if not context.executable:
             raise WorkspaceUnavailableError(context)
 
-        if context.state is BindingState.UNBOUND:
-            return self._volume_copy_dir(workspace_id)
-
-        root = context.root
-        if not root:  # pragma: no cover - BOUND_READY 必有 root
-            raise WorkspaceUnavailableError(context)
-        if context.prefix:
-            # 带前缀的绑定：虚拟视图里多一层目录（`workspace/{id}/Data/…` ↔
-            # `local_root/…`），而 Agent 的相对路径补全不带这一层。半映射的结果是
-            # "读得到一部分、写错另一部分"，所以宁可停在这里。
-            raise SandboxPathError(
-                f"该工作区绑定目录带前缀层 {context.prefix!r}，虚拟路径与本地路径"
-                "不是一一对应，当前版本未接入这种绑定。请在工作区设置里重新绑定"
-                "到实际的工作目录。"
-            )
-
-        # 仍然维护 `{root}/workspace` 联接。S4 之后 shell 不再依赖它（cwd 是工作区根、
-        # 命令里的虚拟路径由 `_translate` 分流），但**未绑定态**与面板仍在用它，
-        # 撤掉会让 `ls workspace` 从"看到旧副本"退化成"目录不存在"，后者更难解释。
-        # 它只创建联接与 `workspace-volumes` 根本身，不会创建 `{id}` 子目录。
-        self._ensure_workspace_mount()
-
-        root_path = Path(root)
-        # 快照说 ready，不代表现在还 ready：目录可能在 run 期间被移动、改名或
-        # 所在磁盘掉线。这里必须**事后再确认一次**，因为下游有多个"看到路径就
-        # mkdir 父目录"的调用点（`LocalFiles.write` 的 `parent.mkdir`、
-        # `LocalCommands.run` 对 cwd 的 mkdir）——不在这里拦住，它们会在原路径
-        # 重建一条空目录树，用户把原目录恢复回来就看到两份内容不同。
-        if not root_path.is_dir():
-            raise WorkspaceUnavailableError(
-                context,
-                "绑定目录在本次执行期间已不可访问（可能被移动、改名，或所在磁盘掉线）",
-            )
-        return root_path.resolve()
+        # `_volume_copy_dir` 会按需创建目录：新工作区的正常路径就是"还不存在"。
+        return self._volume_copy_dir(workspace_id)
 
     def virtual(self, real: Path) -> str:
         """真实路径 → 虚拟路径（回给模型的路径必须是 `/home/user/...`）。
@@ -917,27 +1052,6 @@ class LocalSandbox:
         if rel is not None:
             posix = rel.as_posix()
             return WORKSPACE.root if posix in ("", ".") else posixpath.join(WORKSPACE.root, posix)
-
-        # 绑定工作区：权威根既不在沙箱树里，也不是 `workspace-volumes`，
-        # 必须在这里还原。否则文件工具返回的是宿主绝对路径（`C:\Users\…`），
-        # 模型把它原样传回来会被 `resolve()` 判成越界——表现为"刚写完就读不到"，
-        # 而且模型会把同一个路径重试到熔断。
-        context = self._context
-        if (
-            context is not None
-            and context.state is BindingState.BOUND_READY
-            and context.root
-        ):
-            bound = Path(context.root)
-            for candidate in (raw, raw.resolve()):
-                bound_rel = _relative_or_none(candidate, bound)
-                if bound_rel is None:
-                    continue
-                base = posixpath.join(
-                    WORKSPACE.root, WORKSPACE.workspace, context.workspace_id
-                )
-                posix = bound_rel.as_posix()
-                return base if posix in ("", ".") else posixpath.join(base, posix)
 
         resolved = raw.resolve()
 
@@ -987,6 +1101,164 @@ class LocalFiles:
         else:
             real.write_bytes(content.encode("utf-8"))
         return self._entry(real)
+
+    def _load_for_edit(self, path: str) -> tuple[Path, bytes, str, os.stat_result]:
+        """读出待编辑的文本，顺带钉住读之前的状态（用于并发保护）。"""
+        real = self._sb.resolve(path)
+        if not real.is_file():
+            raise FileNotFoundError(f"{path} 不存在或不是文件")
+        stat_before = real.stat()
+        if stat_before.st_size > MAX_READ_BYTES:
+            raise ValueError(
+                f"文件超过 {MAX_READ_BYTES // (1024 * 1024)}MB，请用 run_shell 分段处理"
+            )
+        raw = real.read_bytes()
+        if b"\x00" in raw:
+            raise ValueError(f"{path} 是二进制文件，只能改文本")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            # 与 `read` 不同，这里**不允许** errors="replace"：读路径把坏字节换成
+            # U+FFFD 只是显示问题，写路径会把替换结果落盘，是不可逆的数据损坏。
+            raise ValueError(
+                f"{path} 不是 UTF-8 文本（{exc.reason}），请用 run_shell 处理"
+            ) from exc
+        return real, raw, text, stat_before
+
+    @staticmethod
+    def _to_lf(text: str) -> tuple[str, bool]:
+        """把 CRLF 统一成 LF 后再做匹配，返回 (工作文本, 是否需要还原)。
+
+        为什么要整体归一化而不是逐条尝试：`edits` 是顺序应用的，第二条的
+        定位串建立在第一条的结果上。如果每条各自决定用哪种换行，两个改动块
+        就会活在两个不同的文本里。
+        """
+        if "\r\n" not in text:
+            return text, False
+        return text.replace("\r\n", "\n"), True
+
+    @staticmethod
+    def _apply_one(
+        base: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool,
+        index: int | None = None,
+    ) -> tuple[str, int]:
+        """在 `base` 上应用一处替换，返回 (新文本, 替换次数)。
+
+        四处拒绝都必须给出可自救的理由：模型看不到文件内容，只看到错误码。
+        """
+        if not old_string:
+            raise ValueError("old_string 不能为空；整篇覆盖请用 sandbox_write_file")
+        if old_string == new_string:
+            raise ValueError("old_string 与 new_string 相同：这次编辑不会改变任何内容")
+
+        old = old_string.replace("\r\n", "\n")
+        new = new_string.replace("\r\n", "\n")
+        occurrences = base.count(old)
+        if occurrences == 0:
+            raise EditMatchError(
+                EditMatchError.NOT_FOUND,
+                "old_string 在文件中找不到。请先用 sandbox_read_file 读回原文，"
+                "按读到的原样提交（含缩进与空格）后再试",
+                index=index,
+            )
+        if occurrences > 1 and not replace_all:
+            raise EditMatchError(
+                EditMatchError.MULTIPLE,
+                f"old_string 在文件中匹配 {occurrences} 处，无法确定改哪一处。"
+                "请把 old_string 扩到能唯一定位（带上前后各一行），"
+                "确认要全部替换时再传 replace_all=true",
+                match_count=occurrences,
+                index=index,
+            )
+        return base.replace(old, new), occurrences
+
+    async def edit(
+        self,
+        path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> EditOutcome:
+        """按 `old_string` 定位并替换，默认要求唯一匹配。
+
+        为什么这件事必须在文件层做：Trace 实测（`50c165b4` 云上花房）同一份
+        60KB 文件的局部修改，模型走 `bash + python -c "s.replace(...)"` 平均
+        19.16s——其中约 8s 是 shell 与隔离层启动。87 次这样的修改共 1,667s，
+        占总时长 32%。模型并不是不知道该改哪一段，而是缺少「只改这一段」的原语，
+        只能在「整篇重写（烧 token）」和「起 shell 跑脚本（烧时间）」之间二选一。
+        """
+        return await self.edit_many(
+            path,
+            [
+                {
+                    "old_string": old_string,
+                    "new_string": new_string,
+                    "replace_all": replace_all,
+                }
+            ],
+        )
+
+    async def edit_many(self, path: str, edits: list[dict[str, Any]]) -> EditOutcome:
+        """同一文件的多个改动块，**全部成功才落盘**。
+
+        原子性不是为了好看：模型一次提交 5 处改动，第 4 处定位串写错时，
+        如果前 3 处已经写进磁盘，它拿回的是一个"半成品文件"，随后所有基于
+        全文的改动都会错位。整体拒绝 + 指明第几条，才能让它只修那一块。
+
+        顺序应用（而不是全部基于原文）：后一个改动块可以定位到前一个改动
+        产生的新内容——这在「先改函数签名、再改所有调用点」时是必需的。
+        """
+        if not edits:
+            raise ValueError("edits 不能为空")
+
+        real, raw, text, stat_before = self._load_for_edit(path)
+        work, restore_crlf = self._to_lf(text)
+
+        total = 0
+        for index, item in enumerate(edits):
+            if not isinstance(item, dict):
+                raise ValueError(f"edits[{index}] 必须是 {{old_string, new_string}} 对象")
+            missing = [k for k in ("old_string", "new_string") if k not in item]
+            if missing:
+                raise ValueError(f"edits[{index}] 缺少字段：{', '.join(missing)}")
+            work, count = self._apply_one(
+                work,
+                str(item["old_string"]),
+                str(item["new_string"]),
+                bool(item.get("replace_all")),
+                index,
+            )
+            total += count
+
+        updated = work.replace("\n", "\r\n") if restore_crlf else work
+
+        # 并发保护：读和写之间文件可能被别的进程改过（模型自己起的 shell 就会改）。
+        # 基于旧内容覆盖新内容是不可察觉的数据丢失，宁可拒绝并要求重读。
+        stat_now = real.stat()
+        if (
+            stat_now.st_mtime_ns != stat_before.st_mtime_ns
+            or stat_now.st_size != stat_before.st_size
+        ):
+            raise ValueError(
+                "文件在这次编辑期间被其他进程改动过（mtime 或大小变了）。"
+                "请重新 sandbox_read_file 确认当前内容后再改"
+            )
+
+        payload = updated.encode("utf-8")
+        if len(payload) > MAX_READ_BYTES:
+            raise ValueError("编辑后文件超过大小上限，请用 run_shell 处理")
+        real.write_bytes(payload)
+
+        return EditOutcome(
+            replacements=total,
+            diff=_unified_diff(text, updated, path),
+            matched_by="eol-normalized" if restore_crlf else "exact",
+            before_bytes=len(raw),
+            after_bytes=len(payload),
+        )
 
     async def list(self, path: str, depth: int = 1) -> list[LocalEntryInfo]:
         real = self._sb.resolve(path)
@@ -1049,6 +1321,89 @@ class LocalFiles:
             raise FileNotFoundError(f"{path} 不存在")
         return self._entry(real)
 
+    async def search(
+        self,
+        path: str,
+        pattern: str,
+        *,
+        glob_pattern: str | None = None,
+        ignore_case: bool = False,
+        literal: bool = False,
+        max_matches: int = MAX_SEARCH_MATCHES,
+    ) -> SearchOutcome:
+        """按内容在文件/目录里定位，只返回「哪个文件、第几行、那行长什么样」。
+
+        为什么需要它：Trace 实测（`609ea03c`）47 条 shell 命令里有 15 条是
+        `grep -n`，累计 1 217.7 秒，占 shell 总耗时 31%。模型不是不会用
+        `sandbox_read_file`——它要的是「这个符号定义在第几行」，而 read_file 只能
+        按行号读，缺了「按内容定位」这一半，于是只能起 shell。
+
+        返回值刻意只带命中行本身，不带上下文：拿到行号后 `sandbox_read_file`
+        可以精确取那几行，两步都比一次性回吐几十行省。
+        """
+        if not pattern:
+            raise ValueError("pattern 不能为空")
+        # literal 走 re.escape：模型想找 `DB.state` 这种含正则元字符的串时，
+        # 不转义会变成「DB + 任意字符 + state」，命中一堆无关行。
+        source = re.escape(pattern) if literal else pattern
+        flags = re.IGNORECASE if ignore_case else 0
+        try:
+            rx = re.compile(source, flags)
+        except re.error as exc:
+            raise ValueError(
+                f"正则不合法（{exc}）。确认要按字面量搜索时请传 literal=true"
+            ) from exc
+
+        real = self._sb.resolve(path)
+        if not real.exists():
+            raise FileNotFoundError(f"{path} 不存在")
+
+        limit = max(1, min(int(max_matches), MAX_SEARCH_MATCHES))
+        hits: list[SearchHit] = []
+        scanned = skipped = 0
+        truncated = False
+
+        for candidate in _iter_search_files(real, glob_pattern):
+            if scanned >= MAX_SEARCH_FILES:
+                truncated = True
+                break
+            try:
+                if candidate.stat().st_size > MAX_SEARCH_FILE_BYTES:
+                    skipped += 1
+                    continue
+                raw = candidate.read_bytes()
+            except OSError:
+                skipped += 1
+                continue
+            if b"\x00" in raw[:8192]:
+                skipped += 1
+                continue
+            scanned += 1
+            # 搜索容忍坏字节：只读不写，U+FFFD 最多影响回显，不会落盘。
+            text = raw.decode("utf-8", errors="ignore")
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if not rx.search(line):
+                    continue
+                hits.append(
+                    SearchHit(
+                        path=self._sb.virtual(candidate),
+                        line=lineno,
+                        text=line.strip()[:MAX_SEARCH_LINE_CHARS],
+                    )
+                )
+                if len(hits) >= limit:
+                    truncated = True
+                    break
+            if len(hits) >= limit:
+                break
+
+        return SearchOutcome(
+            hits=hits,
+            files_scanned=scanned,
+            files_skipped=skipped,
+            truncated=truncated,
+        )
+
     def _entry(self, real: Path) -> LocalEntryInfo:
         try:
             stat = real.stat()
@@ -1062,6 +1417,25 @@ class LocalFiles:
             type=FileType.DIR if is_dir else FileType.FILE,
             size=0 if is_dir else size,
         )
+
+
+#: Windows ASRT 每条命令都要重新启动一个隔离会话（没有长驻/复用模式），实测
+#: 单次启动约 115–150s（docs/investigations/windows-srt-per-command-overhead.md；
+#: 2026-12-19 trace 中 `echo hello` 137s、`env | grep` 148.6s）。`timeout` 参数
+#: 表达的是**命令本身**的预算，隔离层启动属于环境成本，必须单独叠加：
+#: 否则 60/90/120s 的 timeout 会在命令真正开始前就把它杀掉（12-19 trace 的
+#: `git clone` 60.9s、`echo probe-ok` 121s 等 exit 124 均由启动时间吃满预算导致）。
+#: 仅 ASRT 后端叠加；host 后端无隔离层启动开销，保持原语义。
+ASRT_STARTUP_GRACE_S = 180.0
+
+
+def _effective_timeout(timeout: float | None, backend: str) -> float | None:
+    """前台等待时长 = 调用方给的命令预算 + ASRT 启动宽限。"""
+    if timeout is None:
+        return None
+    if backend == "asrt":
+        return timeout + ASRT_STARTUP_GRACE_S
+    return timeout
 
 
 class LocalCommands:
@@ -1105,7 +1479,10 @@ class LocalCommands:
                 command=command,
                 env=env,
                 shell_exe=POSIX_SHELL,
-                bound_root=self._bound_root(),
+                # 托管型工作区恒在沙箱树内（`{root}/workspace` → `workspace-volumes`），
+                # 不需要额外放行；引用型工作区（目录是联接指向用户自己的目录）
+                # 必须显式放行，否则策略层按 cwd 推断不出「这是工作区」。
+                bound_root=self._sb.bound_workspace_root(),
                 background=background,
                 session_id=self._sb._session_id,
                 workspace_id=(self._sb.workspace_context.workspace_id if self._sb.workspace_context else ""),
@@ -1120,6 +1497,9 @@ class LocalCommands:
             )
             raise
         argv, env = exec_plan.argv, exec_plan.env
+        # 隔离后端名进 trace：A/B 对比时「50 次 run_shell」到底是 50 次 srt 冷启动，
+        # 还是走的本机直通后端，决定着那 65 分钟能不能拿来论证收益。
+        record_tool_trace(isolation_backend=exec_plan.backend)
         started = time.monotonic()
 
         async def _finish(
@@ -1168,15 +1548,32 @@ class LocalCommands:
                 await self._rollback_background(proc, exc, command=cmd)
                 await _finish(1, "failed", proc.pid)
                 raise
+            # Job 记录与 pid 台账**同时**建立：台账回答"这个 pid 还归不归我管"，
+            # Job 回答"这条命令最后成了没有"。创建顺序必须在 `reap` 之前——否则
+            # 进程可能在回调触发时还没有 job_id，终态就写不到任何地方。
+            job = job_registry.create(
+                self._sb._process_owner,
+                pid=proc.pid,
+                cmd=cmd,
+                cwd=self._sb.virtual(work_dir),
+                log_path=self._sb.virtual(log_path),
+            )
+
+            def _on_background_exit(exit_code: int | None) -> None:
+                # 退出码先落 Job（唯一可信来源），再收尾隔离层。旧实现这里写死
+                # `exit_code=0`，于是后台任务在审计里永远是"成功"。
+                job_registry.finish(job.job_id, exit_code)
+                isolation.finish(
+                    exec_plan,
+                    exit_code=exit_code if exit_code is not None else 0,
+                    duration_ms=0.0,
+                    outcome="exited",
+                )
+
             # 必须有人 wait：否则 POSIX 上每次启动都留一个 zombie，且 transport
             # 会活过事件循环、GC 时对已失效的句柄报警。台账不持有 Process，
             # 回收责任交给这个后台 task。进程真正退出后再收尾删脚本。
-            process_registry.reap(
-                proc,
-                on_exit=lambda: isolation.finish(
-                    exec_plan, exit_code=0, duration_ms=0.0, outcome="exited"
-                ),
-            )
+            process_registry.reap(proc, on_exit=_on_background_exit)
             # **必须 `keep_script=True`**：脚本是 srt 的运行入口（`bash <script>`），
             # 启动成功就删会在几十毫秒内把它掐死。以前的表现是"返回了 pid，
             # 随后 list_processes 空、端口从未监听"，而日志里只有一行
@@ -1189,15 +1586,71 @@ class LocalCommands:
                 log_path=self._sb.virtual(log_path),
             )
 
+        effective_timeout = _effective_timeout(timeout, exec_plan.backend)
+        settings_path = getattr(exec_plan, "settings_path", "")
+        if asrt_session.can_reuse(
+            backend=exec_plan.backend,
+            settings_path=settings_path,
+            background=background,
+            envs=envs,
+            shell_exe=POSIX_SHELL,
+        ):
+            assert POSIX_SHELL is not None  # can_reuse 已确认
+            shell_exe = POSIX_SHELL
+            session_outcome: asrt_session.SessionCommandResult | None = None
+            try:
+                session_outcome = await asrt_session.run_session_command(
+                    owner=self._sb._process_owner,
+                    sandbox_root=self._sb.root,
+                    policy_digest=exec_plan.policy_digest,
+                    policy_version=exec_plan.policy_version,
+                    settings_path=settings_path,
+                    shell_exe=shell_exe,
+                    env=env,
+                    work_dir_bash=self._shell_path_of(work_dir),
+                    argv_for_script=lambda script: asrt_backend.build_argv(
+                        srt_exe=argv[0],
+                        settings_path=Path(settings_path),
+                        shell_exe=shell_exe,
+                        command=command,
+                        script=script,
+                    ),
+                    command=command,
+                    timeout=timeout,
+                    startup_grace=ASRT_STARTUP_GRACE_S,
+                    spawn_kwargs=self._spawn_kwargs(),
+                )
+            except asrt_session.AsrtSessionUnavailable as exc:
+                # 会话层起不来：回退一次性 srt（仍是隔离执行，只是重新付一次启动成本）
+                logger.warning("asrt_session_fallback detail=%s", exc)
+                session_outcome = None
+            except asyncio.CancelledError:
+                await _finish(130, "canceled")
+                raise
+            if session_outcome is not None:
+                if session_outcome.timed_out:
+                    await _finish(124, "timeout")
+                    stderr = f"命令超时（{timeout} 秒）已被终止: {cmd}"
+                    return LocalCommandResult(stdout="", stderr=stderr, exit_code=124)
+                await _finish(session_outcome.exit_code, "exited")
+                return LocalCommandResult(
+                    stdout=self._normalize(_decode_output(session_outcome.stdout)),
+                    stderr=self._normalize(_decode_output(session_outcome.stderr)),
+                    exit_code=session_outcome.exit_code,
+                )
+
         proc = await self._spawn(argv, work_dir, env, log_path=None)
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
         except (asyncio.TimeoutError, TimeoutError):
             await self._kill_tree(proc)
             await _finish(124, "timeout", proc.pid)
+            stderr = f"命令超时（{timeout} 秒）已被终止: {cmd}"
+            if effective_timeout != timeout:
+                stderr += f"；已包含隔离层启动宽限 {ASRT_STARTUP_GRACE_S:g}s"
             return LocalCommandResult(
                 stdout="",
-                stderr=f"命令超时（{timeout} 秒）已被终止: {cmd}",
+                stderr=stderr,
                 exit_code=124,
             )
         except asyncio.CancelledError:
@@ -1212,21 +1665,6 @@ class LocalCommands:
             stderr=self._normalize(_decode_output(err or b"")),
             exit_code=proc.returncode or 0,
         )
-
-    def _bound_root(self) -> str | None:
-        """本次执行的绑定工作区根（未绑定 / 无上下文返回 None）。
-
-        隔离策略据此决定"哪里可写"：绑定态必须只放行用户选定的那个目录，
-        而不是整个 `workspace-volumes`。
-        """
-        context = self._sb.workspace_context
-        if (
-            context is not None
-            and context.state is BindingState.BOUND_READY
-            and context.root
-        ):
-            return str(context.root)
-        return None
 
     def _normalize(self, text: str) -> str:
         """把输出里的宿主真实路径还原成虚拟路径。
@@ -1261,14 +1699,6 @@ class LocalCommands:
         root = self._sb.root
         volumes = data_root() / "workspace-volumes"
         targets: list[tuple[Path, str]] = []
-        context = self._sb.workspace_context
-        if context is not None and context.state is BindingState.BOUND_READY and context.root:
-            targets.append(
-                (
-                    Path(context.root),
-                    posixpath.join(WORKSPACE.root, WORKSPACE.workspace, context.workspace_id),
-                )
-            )
         targets.append((volumes, f"{WORKSPACE.root}/{WORKSPACE.workspace}"))
         targets.append((root, WORKSPACE.root))
         pairs: list[tuple[str, str]] = []
@@ -1293,14 +1723,6 @@ class LocalCommands:
         """
         workspace_base = posixpath.join(WORKSPACE.root, WORKSPACE.workspace)
         pairs: list[tuple[str, str]] = []
-        context = self._sb.workspace_context
-        if context is not None and context.state is BindingState.BOUND_READY and context.root:
-            pairs.append(
-                (
-                    posixpath.join(workspace_base, context.workspace_id),
-                    self._shell_path_of(Path(context.root)),
-                )
-            )
         pairs.append((workspace_base, self._shell_path_of(data_root() / "workspace-volumes")))
         pairs.append(
             (
@@ -1390,9 +1812,21 @@ class LocalCommands:
                 **self._spawn_kwargs(),
             }
         try:
-            if isinstance(argv, list):
-                return await asyncio.create_subprocess_exec(*argv, **kwargs)
-            return await asyncio.create_subprocess_shell(argv, **kwargs)
+            try:
+                if isinstance(argv, list):
+                    proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+                else:
+                    proc = await asyncio.create_subprocess_shell(argv, **kwargs)
+            except OSError:
+                # 失败必须单独计数：只看成功数时，「启动次数下降」可能是失败变多了
+                # 而不是 shell 依赖变少了——这两种结论在 A/B 里指向完全相反的决策。
+                bump_tool_trace("shell_spawn_failures")
+                raise
+            # 只统计**真正创建成功**的子进程。计数范围就是本方法：`commands.run`
+            # 的前台与后台两条路径各调用一次；git push 等由服务端自己起的一次性
+            # 进程不走这里，也不该混进「shell 启动次数」。
+            bump_tool_trace("shell_spawns")
+            return proc
         finally:
             # 创建完成后子进程已持有自己的句柄副本，父进程这侧必须关掉，
             # 否则文件一直占着，用户/其它工具读不到最新内容。

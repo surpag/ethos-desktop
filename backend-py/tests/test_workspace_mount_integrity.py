@@ -496,3 +496,28 @@ def test_link_target_on_real_junction(sandbox: LocalSandbox, data_dir: Path) -> 
 
     assert read_back is not None and read_back.is_absolute()
     assert _same_dir(read_back, target)
+
+
+def test_is_link_single_source_and_behavior(tmp_path: Path) -> None:
+    """`_is_link` 只有一份实现，且判据对四类对象都正确。
+
+    搜索遍历与挂载摘除共用它：前者决定"要不要进目录 / 读文件"，后者决定
+    "能不能删链接"。两份实现漂移的表现是「搜索挡住了但删链接删到目标」，
+    或反过来——都是静默的安全回归，没有别的地方会发现它。
+    """
+    from edith_backend.internal import fslinks as fslinks_mod
+
+    assert local_mod._is_link is fslinks_mod._is_link
+
+    plain = tmp_path / "plain.txt"
+    plain.write_text("x", encoding="utf-8")
+    plain_dir = tmp_path / "plain-dir"
+    plain_dir.mkdir()
+    assert local_mod._is_link(plain) is False
+    assert local_mod._is_link(plain_dir) is False
+
+    link = tmp_path / "junction"
+    # 用 junction：普通 Windows 账号就能建，不需要开发者模式或管理员权限。
+    if not fslinks_mod._make_link(link, plain_dir):
+        pytest.skip("当前环境无法创建目录联接/符号链接")
+    assert local_mod._is_link(link) is True

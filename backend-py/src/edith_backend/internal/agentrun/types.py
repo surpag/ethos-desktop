@@ -25,6 +25,14 @@ class Request:
     message: str = ""
     image_ids: list[str] = field(default_factory=list)
     upload_paths: list[str] = field(default_factory=list)
+    #: 用户本次选择的**本地文件绝对路径**（只读引用，零拷贝）。
+    #: 与 `upload_paths` 的区别：那些是已经传进沙箱 `uploads/` 的相对路径，
+    #: 这些是原地不动的宿主路径，由 `sandbox/attachments.py` 按 run 授权。
+    attachment_paths: list[str] = field(default_factory=list)
+    #: 用户本次从**工作区目录树**里选中的文件（沙箱内虚拟路径，如
+    #: `workspace/{id}/src/main.py`）。与 `upload_paths` 的区别：那些是用户上传的
+    #: 外部文件，这些是工作区里本来就在的项目文件，不入 uploads/、不复制。
+    workspace_paths: list[str] = field(default_factory=list)
     model_id: str = ""
     reasoning_option_id: str = ""
     workspace_id: str = ""

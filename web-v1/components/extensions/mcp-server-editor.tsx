@@ -3,7 +3,7 @@
 // MCPServerEditor 负责编辑一个 MCP 服务及其请求头。
 import { Plus, Trash2, X } from "lucide-react";
 
-import type { MCPTransport } from "@/lib/mcp/type";
+import { ETHOS_GIT_TOKEN_PLACEHOLDER, type MCPTransport } from "@/lib/mcp/type";
 
 export type MCPHeaderDraft = {
   name: string;
@@ -43,6 +43,27 @@ export function MCPServerEditor({
     onChange({
       ...draft,
       headers: draft.headers.map((header, current) => current === index ? { ...header, ...change } : header),
+    });
+  }
+
+  /**
+   * 一键写入 Authorization 占位符：「设置 → Git 仓库」里那条 PAT 由后端在连接时替换。
+   *
+   * 已有 Authorization 行时只改它的值，不新增重复行——两条 Authorization 会让
+   * 服务端取哪一条变得不可预测（上一版就是多了一条错的 `Auth`，把整个服务拖垮）。
+   */
+  function useGitHubCredential() {
+    const value = `Bearer ${ETHOS_GIT_TOKEN_PLACEHOLDER}`;
+    const index = draft.headers.findIndex(
+      (header) => header.name.trim().toLowerCase() === "authorization",
+    );
+    if (index >= 0) {
+      updateHeader(index, { value });
+      return;
+    }
+    onChange({
+      ...draft,
+      headers: [...draft.headers, { name: "Authorization", value, hasValue: false }],
     });
   }
 
@@ -98,18 +119,30 @@ export function MCPServerEditor({
         <div className="flex items-baseline justify-between gap-4">
           <div>
             <h4 className="text-sm font-medium">HTTP Headers</h4>
-            <p className="mt-1 text-xs text-muted">可选。密钥只会写入服务端，读取时不会显示。</p>
+            <p className="mt-1 text-xs text-muted">
+              可选。密钥只会写入服务端，读取时不会显示。填 <code>{ETHOS_GIT_TOKEN_PLACEHOLDER}</code>{" "}
+              表示使用「设置 → Git 仓库」里已连接的 GitHub 凭据，无需在此重复粘贴令牌。
+            </p>
           </div>
-          <button
-            className="inline-flex items-center gap-1 text-sm text-muted transition-colors hover:text-ink"
-            type="button"
-            onClick={() => onChange({
-              ...draft,
-              headers: [...draft.headers, { name: "", value: "", hasValue: false }],
-            })}
-          >
-            <Plus className="size-3.5" />添加 Header
-          </button>
+          <div className="flex shrink-0 items-center gap-3">
+            <button
+              className="inline-flex items-center gap-1 text-sm text-muted transition-colors hover:text-ink"
+              type="button"
+              onClick={useGitHubCredential}
+            >
+              使用 GitHub 凭据
+            </button>
+            <button
+              className="inline-flex items-center gap-1 text-sm text-muted transition-colors hover:text-ink"
+              type="button"
+              onClick={() => onChange({
+                ...draft,
+                headers: [...draft.headers, { name: "", value: "", hasValue: false }],
+              })}
+            >
+              <Plus className="size-3.5" />添加 Header
+            </button>
+          </div>
         </div>
 
         <div className="mt-3 space-y-2">

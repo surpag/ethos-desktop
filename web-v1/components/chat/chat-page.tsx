@@ -6,6 +6,7 @@ import { Globe, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { AccountMenu } from "@/components/account-menu";
 import { BrowserPanel } from "@/components/browser/browser-panel";
 import { getBrowserBridge } from "@/lib/browser/bridge";
+import { openRequestPatch } from "@/lib/browser/panel-init";
 import { AppSidebar } from "@/components/app-sidebar";
 import { SettingsDialog } from "@/components/settings/settings-dialog";
 import { emptySessionUsage } from "@/lib/chat/type";
@@ -20,6 +21,7 @@ import type {
   Timeline,
   UserBlock,
 } from "@/lib/chat/type";
+import type { MemoryStats } from "@/lib/memory/type";
 import type { AvailableModelCatalogResponse, ModelInfo } from "@/lib/models/type";
 import { subscribeModelsChanged } from "@/lib/models/events";
 
@@ -187,10 +189,18 @@ function readStreamSeq(requestId: string): number {
     ?? 0;
 }
 
-function messageWithUploads(content: string, uploadPaths: string[]) {
+/** 取路径最后一段：上传路径是沙箱内 POSIX 路径，零拷贝附件是宿主绝对路径
+ *  （Windows 上带 `\`），两种都要能取到文件名。 */
+function baseName(path: string): string {
+  const text = path.trim();
+  const index = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"));
+  return index >= 0 ? text.slice(index + 1) || text : text;
+}
+
+function messageWithAttachments(content: string, paths: string[]) {
   const message = content.trim();
-  if (uploadPaths.length === 0) return message;
-  const files = uploadPaths.map((path) => `- \`${path.split("/").at(-1) || path}\``).join("\n");
+  if (paths.length === 0) return message;
+  const files = paths.map((path) => `- \`${baseName(path)}\``).join("\n");
   const attachments = `附件：\n${files}`;
   return message ? `${message}\n\n${attachments}` : attachments;
 }
@@ -202,6 +212,21 @@ export function ChatPage() {
   const [runningBySession, setRunningBySession] = useState<Record<string, string>>({});
   const [cancellingBySession, setCancellingBySession] = useState<Record<string, boolean>>({});
   const [isLoadingConversations, setIsLoadingConversations] = useState(true);
+  // 待确认记忆数：只用于侧边栏角标。拉不到就保持 0，不让辅助信息影响聊天主流程。
+  const [pendingMemories, setPendingMemories] = useState(0);
+  useEffect(() => {
+    async function loadMemoryStats() {
+      try {
+        const response = await fetch("/api/memories/stats");
+        if (!response.ok) return;
+        const stats = await response.json() as MemoryStats;
+        setPendingMemories(stats.byStatus.candidate ?? 0);
+      } catch {
+        // 忽略：角标不是必需品
+      }
+    }
+    void loadMemoryStats();
+  }, []);
   const [sessions, setSessions] = useState<ChatSession[]>([emptySession]);
   const [activeSessionID, setActiveSessionID] = useState("new-session");
   const [activeWorkspaceID, setActiveWorkspaceID] = useState<string | null>(null);
@@ -226,6 +251,18 @@ export function ChatPage() {
     return bridge.onToggleRequest(() => {
       setBrowserOpen((current) => !current);
       setSandboxOpen(false);
+    });
+  }, []);
+
+  // Agent 请求展开浏览器（如 `browser_open_url` 在零标签页时）：单向、幂等。
+  // 与快捷键不同，这里**不翻转**——面板已经开着就保持开着，只让 Sandbox 让位。
+  useEffect(() => {
+    const bridge = getBrowserBridge();
+    if (!bridge?.onOpenRequest) return;
+    return bridge.onOpenRequest(() => {
+      const next = openRequestPatch();
+      setBrowserOpen(next.browserOpen);
+      setSandboxOpen(next.sandboxOpen);
     });
   }, []);
   // 提示也按会话分槽：原来只有一个槽位，两个会话同时断流时后一个会覆盖前一个，
@@ -959,7 +996,13 @@ export function ChatPage() {
     // ManagedRunner 不再报告该 requestID 为运行中，才能确认已结束。
   }
 
-  async function sendMessage(content: string, imageIDs: string[], uploadPaths: string[]): Promise<boolean> {
+  async function sendMessage(
+    content: string,
+    imageIDs: string[],
+    uploadPaths: string[],
+    attachmentPaths: string[],
+    workspacePaths: string[],
+  ): Promise<boolean> {
     const sessionID = activeSession.id;
     // 只挡「同一会话重复发」。不同会话本来就该能同时跑：后端按
     // (user_id, session_id) 与 (user_id, workspace_id) 两级互斥，不同会话不冲突。
@@ -978,7 +1021,7 @@ export function ChatPage() {
     const userBlock: UserBlock = {
       type: "user",
       id: crypto.randomUUID(),
-      content: messageWithUploads(content, uploadPaths),
+      content: messageWithAttachments(content, [...uploadPaths, ...attachmentPaths, ...workspacePaths]),
       images: imageIDs.map((id) => ({ id })),
       createdAt: now,
     };
@@ -990,7 +1033,7 @@ export function ChatPage() {
 
         return {
           ...session,
-          title: session.timeline.blocks.length === 0 ? (content.slice(0, 18) || (uploadPaths.length > 0 ? "附件" : "图片")) : session.title,
+          title: session.timeline.blocks.length === 0 ? (content.slice(0, 18) || (uploadPaths.length + attachmentPaths.length + workspacePaths.length > 0 ? "附件" : "图片")) : session.title,
           timeline: {
             blocks: [...session.timeline.blocks, userBlock],
           },
@@ -1012,6 +1055,9 @@ export function ChatPage() {
           message: content,
           imageIds: imageIDs,
           uploadPaths,
+          // 空数组不落字段：绝大多数请求没有零拷贝附件，没必要多带一个空键。
+          ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
+          ...(workspacePaths.length > 0 ? { workspacePaths } : {}),
           modelId: modelID,
           ...(reasoningOptionID ? { reasoningOptionId: reasoningOptionID } : {}),
           ...(activeSession.workspaceId ? { workspaceId: activeSession.workspaceId } : {}),
@@ -1076,6 +1122,7 @@ export function ChatPage() {
           activeSessionID={activeSession.id}
           isLoading={isLoadingConversations}
           sessions={sessions}
+          pendingMemoryCount={pendingMemories}
           runningSessionIDs={runningSessionIDs}
           workspaces={workspaces}
           activeWorkspaceID={activeWorkspaceID}
@@ -1164,6 +1211,8 @@ export function ChatPage() {
           isCancelling={isCancelling}
           archived={!!activeSession.archived}
           sessionID={activeSession.id}
+          workspaceId={activeWorkspaceID}
+          workspaceName={workspaces.find((item) => item.workspaceId === activeWorkspaceID)?.name}
           modelID={modelID}
           models={models}
           reasoningOptionID={reasoningOptionID}

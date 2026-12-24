@@ -18,15 +18,24 @@ from edith_backend.internal.permissions.paths import PathRejected, guard_real_pa
 USER = "panel-guard-user"
 
 
-def _create_workspace(
-    client: TestClient, name: str, session: str, root: Path | None = None
-) -> str:
-    payload: dict[str, object] = {"userId": USER, "name": name, "sessionId": session}
-    if root is not None:
-        payload["localRoot"] = str(root)
-    created = client.post("/internal/workspaces", json=payload)
+def _create_workspace(client: TestClient, name: str, session: str) -> str:
+    created = client.post(
+        "/internal/workspaces",
+        json={"userId": USER, "name": name, "sessionId": session},
+    )
     assert created.status_code == 200, created.text
     return created.json()["workspaceId"]
+
+
+def _workspace_dir(workspace_id: str, files: dict[str, str] | None = None) -> Path:
+    """按新模型直接在工作区目录里造文件（不再有「绑定到外部目录」）。"""
+    from edith_backend.config import data_root
+
+    root = data_root() / "workspace-volumes" / workspace_id
+    root.mkdir(parents=True, exist_ok=True)
+    for name, content in (files or {}).items():
+        (root / name).write_text(content, encoding="utf-8")
+    return root
 
 
 def _read(client: TestClient, session: str, path: str):
@@ -46,26 +55,21 @@ def _list(client: TestClient, session: str, path: str):
 # ---- 面板 HTTP 契约 ----
 
 
-def test_panel_refuses_sensitive_file(client: TestClient, tmp_path: Path) -> None:
-    bound = tmp_path / "proj-env"
-    bound.mkdir()
-    (bound / ".env").write_text("OPENAI_API_KEY=sk-real", encoding="utf-8")
-    (bound / "app.py").write_text("print(1)", encoding="utf-8")
-    workspace_id = _create_workspace(client, "guard-env", "sess-guard-env", bound)
+def test_panel_refuses_sensitive_file(client: TestClient) -> None:
+    workspace_id = _create_workspace(client, "guard-env", "sess-guard-env")
+    _workspace_dir(workspace_id, {".env": "OPENAI_API_KEY=sk-real", "app.py": "print(1)"})
 
     response = _read(client, "sess-guard-env", f"workspace/{workspace_id}/.env")
     assert response.status_code == 403, response.text
     assert response.json()["type"] == "path_forbidden"
 
 
-def test_panel_listing_hides_sensitive_entries(client: TestClient, tmp_path: Path) -> None:
+def test_panel_listing_hides_sensitive_entries(client: TestClient) -> None:
     """列表与读取同一套语义：点开会被拒的条目也不该出现在枚举结果里。"""
-    bound = tmp_path / "proj-list"
-    bound.mkdir()
-    (bound / "app.py").write_text("print(1)", encoding="utf-8")
-    (bound / ".env.local").write_text("X=1", encoding="utf-8")
-    (bound / "id_rsa").write_text("key", encoding="utf-8")
-    workspace_id = _create_workspace(client, "guard-list", "sess-guard-list", bound)
+    workspace_id = _create_workspace(client, "guard-list", "sess-guard-list")
+    _workspace_dir(
+        workspace_id, {"app.py": "print(1)", ".env.local": "X=1", "id_rsa": "key"}
+    )
 
     response = _list(client, "sess-guard-list", f"workspace/{workspace_id}")
     assert response.status_code == 200, response.text
@@ -73,19 +77,16 @@ def test_panel_listing_hides_sensitive_entries(client: TestClient, tmp_path: Pat
     assert names == ["app.py"]
 
 
-def test_panel_refuses_sensitive_path_without_local_binding(
-    client: TestClient, tmp_path: Path
-) -> None:
-    """未绑定工作区（沙箱分支）同样受约束：判定发生在选路之前。"""
-    workspace_id = _create_workspace(client, "guard-unbound", "sess-guard-unbound")
-    response = _read(client, "sess-guard-unbound", f"workspace/{workspace_id}/.ssh/id_rsa")
+def test_panel_refuses_sensitive_path_in_empty_workspace(client: TestClient) -> None:
+    """工作区目录还没建时同样受约束：判定发生在选路之前。"""
+    workspace_id = _create_workspace(client, "guard-empty", "sess-guard-empty")
+    response = _read(client, "sess-guard-empty", f"workspace/{workspace_id}/.ssh/id_rsa")
     assert response.status_code == 403, response.text
 
 
-def test_panel_refuses_uploading_sensitive_name(client: TestClient, tmp_path: Path) -> None:
-    bound = tmp_path / "proj-upload"
-    bound.mkdir()
-    workspace_id = _create_workspace(client, "guard-upload", "sess-guard-upload", bound)
+def test_panel_refuses_uploading_sensitive_name(client: TestClient) -> None:
+    workspace_id = _create_workspace(client, "guard-upload", "sess-guard-upload")
+    root = _workspace_dir(workspace_id)
 
     response = client.post(
         "/internal/sandbox/files/upload",
@@ -93,14 +94,12 @@ def test_panel_refuses_uploading_sensitive_name(client: TestClient, tmp_path: Pa
         files={"file": (".env", b"SECRET=1", "text/plain")},
     )
     assert response.status_code == 403, response.text
-    assert not (bound / ".env").exists()
+    assert not (root / ".env").exists()
 
 
-def test_panel_still_reads_normal_file(client: TestClient, tmp_path: Path) -> None:
-    bound = tmp_path / "proj-ok"
-    bound.mkdir()
-    (bound / "note.md").write_text("# hi", encoding="utf-8")
-    workspace_id = _create_workspace(client, "guard-ok", "sess-guard-ok", bound)
+def test_panel_still_reads_normal_file(client: TestClient) -> None:
+    workspace_id = _create_workspace(client, "guard-ok", "sess-guard-ok")
+    _workspace_dir(workspace_id, {"note.md": "# hi"})
 
     response = _read(client, "sess-guard-ok", f"workspace/{workspace_id}/note.md")
     assert response.status_code == 200, response.text

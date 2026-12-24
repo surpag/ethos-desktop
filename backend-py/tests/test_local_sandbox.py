@@ -16,10 +16,12 @@ import sys
 import pytest
 
 from edith_backend.internal.sandbox.local import (
+    ASRT_STARTUP_GRACE_S,
     POSIX_SHELL,
     LocalSandbox,
     SandboxPathError,
     _decode_output,
+    _effective_timeout,
 )
 
 SANDBOX_PATH_ERROR = SandboxPathError
@@ -326,6 +328,84 @@ def test_command_timeout_is_killed(sandbox: LocalSandbox) -> None:
     asyncio.run(body())
 
 
+def test_effective_timeout_separates_asrt_startup_from_command_budget() -> None:
+    """ASRT 启动是环境成本：命令预算之外单独叠加宽限，host 后端保持原语义。"""
+    assert _effective_timeout(90.0, "asrt") == 90.0 + ASRT_STARTUP_GRACE_S
+    assert _effective_timeout(90.0, "unsafe-host") == 90.0
+    assert _effective_timeout(None, "asrt") is None
+
+
+class _FakeProc:
+    pid = 999999
+    returncode = 0
+
+    def __init__(self, delay: float) -> None:
+        self.delay = delay
+
+    async def communicate(self):
+        await asyncio.sleep(self.delay)
+        return b"ok", b""
+
+
+class _FakeAsrtPlan:
+    backend = "asrt"
+    argv = ["fake-srt"]
+    env: dict[str, str] = {}
+    command = "echo ok"
+    workspace_root = ""
+    policy_digest = ""
+    policy_version = ""
+    backend_version = ""
+    dropped_env: tuple[str, ...] = ()
+    injected_env: tuple[str, ...] = ()
+
+
+def _patch_fake_asrt(sandbox: LocalSandbox, monkeypatch, *, delay: float, grace: float) -> None:
+    """把隔离层换成 ASRT 假计划，只验证超时等待时长，不真的起 srt。"""
+    from edith_backend.internal.sandbox import local as local_mod
+
+    async def _fake_spawn(*args, **kwargs):  # noqa: ANN002, ANN003
+        return _FakeProc(delay)
+
+    async def _noop_record(*args, **kwargs):  # noqa: ANN002, ANN003
+        return None
+
+    async def _noop_kill(*args, **kwargs):  # noqa: ANN002, ANN003
+        return None
+
+    monkeypatch.setattr(local_mod, "ASRT_STARTUP_GRACE_S", grace)
+    monkeypatch.setattr(local_mod.isolation, "plan", lambda **kwargs: _FakeAsrtPlan())
+    monkeypatch.setattr(local_mod.isolation, "finish", lambda *args, **kwargs: None)
+    monkeypatch.setattr(local_mod.isolation, "record", _noop_record)
+    monkeypatch.setattr(sandbox.commands, "_spawn", _fake_spawn)
+    monkeypatch.setattr(sandbox.commands, "_kill_tree", _noop_kill)
+
+
+def test_asrt_command_gets_startup_grace_before_timeout(sandbox: LocalSandbox, monkeypatch) -> None:
+    """timeout=0.05s、启动+命令=0.12s：有 ASRT 启动宽限时应正常完成，不算超时。"""
+    _patch_fake_asrt(sandbox, monkeypatch, delay=0.12, grace=0.2)
+
+    async def body() -> None:
+        result = await sandbox.commands.run("echo ok", timeout=0.05)
+        assert result.exit_code == 0
+        assert "ok" in result.stdout
+
+    asyncio.run(body())
+
+
+def test_asrt_timeout_message_mentions_startup_grace(sandbox: LocalSandbox, monkeypatch) -> None:
+    """真的超出「命令预算 + 启动宽限」才报 124，并在错误里说明宽限。"""
+    _patch_fake_asrt(sandbox, monkeypatch, delay=0.2, grace=0.01)
+
+    async def body() -> None:
+        result = await sandbox.commands.run("echo slow", timeout=0.02)
+        assert result.exit_code == 124
+        assert "超时" in result.stderr
+        assert "宽限" in result.stderr
+
+    asyncio.run(body())
+
+
 def test_command_background_list_and_kill(sandbox: LocalSandbox) -> None:
     async def body() -> None:
         cmd = "ping -n 20 127.0.0.1 > nul" if sys.platform == "win32" else "sleep 20"
@@ -394,6 +474,57 @@ def test_service_local_backend_registers_and_reuses(tmp_path, monkeypatch) -> No
         existing = await service.existing_workspace("u1", "s1")
         assert isinstance(existing, LocalSandbox)
         assert existing.root == first.root
+
+        await db.close()
+
+    asyncio.run(body())
+
+
+def test_service_workspace_concurrent_init_registers_once(tmp_path, monkeypatch) -> None:
+    """并发首次 `workspace()` 不能撞 `user_sandboxes` 主键。
+
+    工具调用会并发打开同一会话；先查后插的竞态表现为 `UNIQUE constraint failed`
+    一路漏到工具层变成 "sandbox unavailable"。
+    """
+    import aiosqlite
+
+    from edith_backend.internal.sandbox.schema import create_schema as create_sandbox_schema
+    from edith_backend.internal.sandbox.service import Service
+
+    monkeypatch.setenv("ETHOS_DATA_DIR", str(tmp_path))
+
+    async def body() -> None:
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await create_sandbox_schema(db)
+        service = Service(db)
+
+        results = await asyncio.gather(
+            *(service.workspace("u1", "s1") for _ in range(8)),
+            return_exceptions=True,
+        )
+        errors = [r for r in results if isinstance(r, Exception)]
+        assert errors == [], errors
+        sandboxes = [r for r in results if isinstance(r, LocalSandbox)]
+        assert len(sandboxes) == 8
+        assert len({s.root for s in sandboxes}) == 1
+        # sandbox_id 是 (user_id, session_id) 的纯函数：所有并发调用与登记值必须一致，
+        # 否则 UPSERT 的 DO UPDATE 会覆盖掉其他调用持有的有效 ID。
+        assert len({s.sandbox_id for s in sandboxes}) == 1
+        returned_ids = {s.sandbox_id for s in sandboxes}
+
+        cursor = await db.execute(
+            "SELECT COUNT(*) AS n, MIN(sandbox_id) AS id FROM user_sandboxes "
+            "WHERE user_id = ? AND session_id = ?",
+            ("u1", "s1"),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        assert row["n"] == 1
+        assert {row["id"]} == returned_ids
+
+        existing = await service.existing_workspace("u1", "s1")
+        assert existing.sandbox_id in returned_ids
 
         await db.close()
 

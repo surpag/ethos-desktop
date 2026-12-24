@@ -414,7 +414,7 @@ npm run build && npx electron scripts/spikes/manager-smoke.cjs   # BrowserManage
 | `view.set` | `{bounds: {x,y,width,height} \| null}` | 视口；`null` = 面板收起（隐藏但不销毁） |
 
 推送方向：`browser:state`（整份状态，30ms 合并）、`browser:toggle-request`（Ctrl+Shift+B，
-仅通知，显隐由 React 决定）。
+仅通知，显隐由 React 决定）、`browser:open-request`（Agent 请求展开，单向幂等，见 §13）。
 
 **验证**：`scripts/spikes/manager-smoke.cjs` 20 项断言全过（多标签、后台打开不抢焦点、
 非当前页压 0、切换换位、导航/后退/前进可用性、收起保留标签页、关闭不误伤、dispose 干净）。
@@ -902,3 +902,74 @@ backend-py/inspect_*.py
 （与 `context`、`tool_call_id` 两次断链是同类改动）。这部分要单独成一个 commit，
 说明「为浏览器 RPC 透传身份」，与浏览器主体功能分开审查；`browser-control.ts`、
 RPC 闸门、IPC 夺权属于控制权实现，与主体一起走。
+
+---
+
+## 13. Agent 主动展开面板与首次导航（2026-11-27）
+
+**问题**：`browser_open_url` 在零标签页时返回 `no_active_tab`，要求用户先手动点开面板。
+Agent 明明知道要做什么，却把动作退化成「请用户操作」。
+
+### 13.1 单向展开事件
+
+新增推送通道 `browser:open-request`（**不复用** `browser:toggle-request`）：
+
+```
+BrowserManager.requestPanelOpen()
+  → win.webContents.send("browser:open-request")
+  → preload.onOpenRequest
+  → BrowserBridge.onOpenRequest
+  → ChatPage: setBrowserOpen(true) + setSandboxOpen(false)
+```
+
+三条约束：
+
+1. **单向**：只置 `true`，面板已打开时保持打开。toggle 的语义是「用户想切换」，
+   Agent 的语义是「我要给你看这一页」，两者不能共用一个事件。
+2. **幂等**：重复请求结果一致。
+3. **不改主进程状态**：面板显隐的唯一真相源仍在 React；主进程也不调用
+   `userTakeover()`——展开面板是 Agent 自己的动作，若算成「用户动手」，
+   它下一步写操作会被自己挤掉控制权。
+
+### 13.2 Agent 专用导航
+
+`BrowserManager.navigateForAgent()` 与用户 IPC 的 `navigate()` 分开：
+
+| | `navigate()`（用户） | `navigateForAgent()`（RPC） |
+| --- | --- | --- |
+| 零标签页 | 抛错（地址栏就在用户眼前） | 自动建一个再导航 |
+| 面板 | 由用户决定 | 主动请求展开 |
+| 返回值 | 立即返回当前快照 | 等 `loadURL` 完成，返回真实结果 |
+
+顺序固定为 **先建标签页 → 再请求展开 → 最后导航**：
+
+- 先请求展开，React 可能先挂载面板并按「没有标签页」补一个空白页；
+- `open()` + `navigate()` 组合会对同一 URL 导航两次，第一次的快照立刻作废。
+
+协议白名单（`normalizeUrl`）、快照失效（`did-navigate → invalidateTab`）、
+`did-fail-load` 错误页、`requireControl(requestId)` 全部沿用，没有新增任何
+IPC 方法、RPC 方法或任意 JS / 任意 selector 能力。
+
+### 13.3 面板初始化竞态
+
+`BrowserPanel` 原先按 `state.tabs.length`（推送副本）判断是否补默认标签页。
+Agent 建页与主进程推送是两条并行链路，挂载那一刻副本仍是 0 → 多出一个空白页。
+
+现在改为：面板展开时先 `command("state")` 取主进程**权威状态**，再决定是否
+`tabs.open`；取不到状态时不建（宁可不建，也不留空白页）。判定被抽成
+`web-v1/lib/browser/panel-init.ts` 的纯函数，由 `web-v1/tests/browser-panel-open.test.ts` 覆盖。
+
+### 13.4 验收
+
+`desktop/scripts/spikes/agent-open-smoke.cjs`（`npm run smoke:agent-open`）：
+真实 `BrowserWindow` + 真实 `preload.js` + 模拟面板行为的 harness 页 + 真实
+`BrowserManager` / RPC / `BrowserToolSet`（Python 探针
+`backend-py/scripts/browser_agent_open_probe.py`）+ 本地固定测试页。
+
+初始状态是**面板关闭、零标签页**，随后验证：自动建页与加载、展开事件到达时
+目标标签页已存在（不补空白页）、已有标签页时复用、面板已打开时不新建、
+真实快照与 ref 点击、用户接管后拒绝、释放后立即可用、导航失败返回真实错误。
+
+**已知限制**：面板上报视口矩形前，视图是 0×0，页面元素 rect 全为 0，快照可能
+返回空列表。面板展开时 `push()` 立即上报（60ms 合并只作用于 resize），窗口极小；
+探针用有限次重试吃掉它。真实模型调用间隔远大于这个窗口。

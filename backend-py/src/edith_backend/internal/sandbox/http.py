@@ -134,14 +134,10 @@ class HTTP:
 
         @router.get("/internal/sandbox/files")
         async def list_files(userId: str = "", sessionId: str = "", path: str = "") -> dict:
-            # 工作区路径优先直读本地磁盘（毫秒级）。本地没有时**是否回落取决于
-            # 权威根是谁**：未绑定工作区与非工作区路径回落到沙箱（沿用改造前行为），
-            # 绑定工作区不回落——那里的权威就是用户目录，回落只会读到
-            # `workspace-volumes/{id}` 那份旧副本，用户会以为自己看的是绑定目录。
+            # 工作区路径优先直读本地磁盘（毫秒级）。本地没有时回落到沙箱：
+            # 两者映射的是同一个目录，回落只是换一个入口把它按需建出来。
             _guard_virtual(path)
             lookup = await self.service.local_workspace_lookup(userId, path)
-            if lookup.kind is LocalLookupKind.UNAVAILABLE:
-                raise EDITHError(409, "workspace_unavailable", lookup.detail)
             if lookup.kind is LocalLookupKind.READY and lookup.path is not None:
                 # `is_dir()` 会跟随链接：先核验真实落点，再决定要不要读它
                 _guard_local(lookup)
@@ -175,12 +171,9 @@ class HTTP:
 
         @router.get("/internal/sandbox/files/content")
         async def read_content(userId: str = "", sessionId: str = "", path: str = "") -> dict:
-            # 与列表同一套判定：绑定态的文件不在本地就是不存在（404），
-            # 不回落——回落读的是另一份数据。
+            # 与列表同一套判定。
             _guard_virtual(path)
             lookup = await self.service.local_workspace_lookup(userId, path)
-            if lookup.kind is LocalLookupKind.UNAVAILABLE:
-                raise EDITHError(409, "workspace_unavailable", lookup.detail)
             if lookup.kind is LocalLookupKind.READY and lookup.path is not None:
                 # `is_file()` 与 `read_text()` 都会跟随链接：先判真实落点
                 _guard_local(lookup)

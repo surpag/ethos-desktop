@@ -1,6 +1,6 @@
 ﻿"use client";
 
-import { CheckCircle2, GitBranch, KeyRound, Plus, Save, ShieldCheck, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Brain, CheckCircle2, GitBranch, KeyRound, Plus, Save, ShieldCheck, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 // browserTimezone 是用户浏览器的本地时区，首次设置时作为默认值。
@@ -29,7 +29,7 @@ const commonTimezones = [
 import type { ModelCatalogResponse, ModelInfo, ProviderInfo } from "@/lib/models/type";
 import { formatContextWindow } from "@/lib/models/type";
 import { notifyModelsChanged } from "@/lib/models/events";
-import type { UserSettingsResponse, PermissionLevel } from "@/lib/userconfig/type";
+import type { UserSettingsResponse, PermissionLevel, MemoryMode } from "@/lib/userconfig/type";
 import { CustomModelDialog } from "./custom-model-dialog";
 import { WorkspaceSettings } from "./workspace-settings";
 
@@ -62,6 +62,29 @@ const PERMISSION_OPTIONS: { value: PermissionLevel; label: string; description: 
   },
 ];
 
+/*
+ * 记忆模式的三个选项。措辞刻意说清「后台会不会额外调一次模型」：
+ * 用户对「记忆」的直觉是「存不存」，而真正让他担心成本的是 manual/off
+ * 里那句「不再自动跑抽取」。
+ */
+const MEMORY_OPTIONS: { value: MemoryMode; label: string; description: string }[] = [
+  {
+    value: "auto",
+    label: "自动",
+    description: "对话结束后自动提取值得记住的内容，每轮对话自动带上。不确定的会进「待确认」等你点头。",
+  },
+  {
+    value: "manual",
+    label: "仅手动",
+    description: "不再自动提取（省一次后台模型调用）。你手动添加或在记忆页确认的内容照常生效。",
+  },
+  {
+    value: "off",
+    label: "关闭",
+    description: "既不提取也不注入。已有记忆全部保留，重新打开就恢复。",
+  },
+];
+
 export function SettingsForm() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -76,6 +99,11 @@ export function SettingsForm() {
   // 猜出来的档位提交，那等于把用户的只读设置静默提权。null 时提交不带这个字段，
   // 后端 COALESCE 保留库里原值。
   const [permissionLevel, setPermissionLevel] = useState<PermissionLevel | null>(null);
+  // 记忆设置独立保存（专用端点），所以单独一套状态与提示；null = 还没读到。
+  const [memoryMode, setMemoryMode] = useState<MemoryMode | null>(null);
+  const [memoryBudget, setMemoryBudget] = useState("");
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryMessage, setMemoryMessage] = useState("");
   const [message, setMessage] = useState("");
   const [gitToken, setGitToken] = useState("");
   const [gitConnected, setGitConnected] = useState(false);
@@ -129,6 +157,12 @@ export function SettingsForm() {
       // 就是 full（`DEFAULT_LEVEL`）。读取**失败**时上面已提前 return，
       // permissionLevel 保持 null（提交时不带该字段，不会把用户设置冲成 full）。
       setPermissionLevel(settings.permissionLevel ?? "full");
+      // 同样以服务端为准；0 显示成空串，输入框提示里写明「留空 = 默认」，
+      // 比直接显示一个 0 更不容易被误解成「预算是 0，等于关闭」。
+      setMemoryMode(settings.memoryMode ?? "auto");
+      setMemoryBudget(
+        settings.memoryBudgetChars > 0 ? String(settings.memoryBudgetChars) : "",
+      );
       setConfigured(Object.fromEntries(
         settings.providers.map((provider) => [provider.providerId, provider.hasApiKey]),
       ));
@@ -177,6 +211,42 @@ export function SettingsForm() {
       return;
     }
     await refreshModels();
+  }
+
+  /*
+   * 记忆设置单独提交。不与「保存」按钮共用，是因为它要能即时生效并且
+   * 不依赖 personality / defaultModelId 这些必填项——用户只想关掉自动记忆时，
+   * 不应该被迫先填一遍模型。
+   */
+  async function saveMemory() {
+    if (!memoryMode) return;
+    setMemorySaving(true);
+    setMemoryMessage("");
+    try {
+      const response = await fetch("/api/settings/memory", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          memoryMode,
+          // 空串 = 未自定义，显式传 0，避免 "0" 与 "" 在后端被解析成不同结果
+          memoryBudgetChars: memoryBudget.trim() === "" ? 0 : Number(memoryBudget),
+        }),
+      });
+      if (!response.ok) {
+        const detail = await response.text();
+        setMemoryMessage(detail || "保存记忆设置失败。");
+        return;
+      }
+      const saved = (await response.json()) as {
+        memoryMode: MemoryMode;
+        memoryBudgetChars: number;
+      };
+      setMemoryMode(saved.memoryMode);
+      setMemoryBudget(saved.memoryBudgetChars > 0 ? String(saved.memoryBudgetChars) : "");
+      setMemoryMessage("记忆设置已保存。");
+    } finally {
+      setMemorySaving(false);
+    }
   }
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -409,6 +479,66 @@ export function SettingsForm() {
               <textarea className="ui-field mt-2 min-h-32 p-3 text-sm leading-6" placeholder="告诉 ETHOS 你的偏好与沟通方式…" value={personality} onChange={(event) => setPersonality(event.target.value)} />
             </label>
           </div>
+        </section>
+
+        <section className="ui-surface overflow-hidden">
+          <header className="flex items-start gap-3 border-b border-border px-5 py-4">
+            <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent"><Brain className="size-4" /></span>
+            <div><h2 className="text-sm font-semibold text-ink">记忆</h2><p className="mt-1 text-xs leading-5 text-muted">决定 ETHOS 会不会自己记住你的事，以及每轮对话带多少进去。改动单独保存，与上面的「保存设置」互不影响。</p></div>
+          </header>
+          <div className="grid gap-2.5 p-4 sm:grid-cols-3">
+            {MEMORY_OPTIONS.map((option) => {
+              const selected = memoryMode === option.value;
+              return (
+                <label
+                  className={`cursor-pointer rounded-xl border p-3.5 transition-colors ${selected ? "border-accent bg-accent-soft" : "border-border bg-surface-subtle hover:border-border-strong"}`}
+                  key={option.value}
+                >
+                  <span className="flex items-center gap-2">
+                    <input
+                      checked={selected}
+                      className="size-3.5 accent-current text-accent"
+                      name="memoryMode"
+                      onChange={() => setMemoryMode(option.value)}
+                      type="radio"
+                      value={option.value}
+                    />
+                    <span className="text-sm font-medium text-ink">{option.label}</span>
+                  </span>
+                  <span className="mt-1.5 block text-[11px] leading-5 text-muted">{option.description}</span>
+                </label>
+              );
+            })}
+          </div>
+          <div className="flex flex-wrap items-end gap-3 border-t border-border px-5 py-4">
+            <label className="block text-xs font-medium text-muted">每轮注入上限（字符）
+              <input
+                className="ui-field mt-2 h-9 w-44 px-3"
+                inputMode="numeric"
+                min={600}
+                max={6000}
+                placeholder="留空 = 默认 2400"
+                step={100}
+                type="number"
+                value={memoryBudget}
+                onChange={(event) => setMemoryBudget(event.target.value)}
+              />
+            </label>
+            <button
+              className="ui-button-primary h-9 shrink-0"
+              disabled={memorySaving || memoryMode === null}
+              onClick={() => void saveMemory()}
+              type="button"
+            >
+              {memorySaving ? "保存中…" : "保存记忆设置"}
+            </button>
+            <p className="min-w-0 flex-1 text-xs leading-5 text-muted">
+              {memoryMessage || "限制的是每轮固定的注入量；超出会按优先级截断，并在页面上标明省略了几条。"}
+            </p>
+          </div>
+          <p className="border-t border-border px-5 py-3 text-[11px] leading-5 text-muted">
+            关闭或仅手动都不会删除任何已有记忆——在左侧「记忆」页随时可以查看、确认或忽略。
+          </p>
         </section>
 
         <WorkspaceSettings />

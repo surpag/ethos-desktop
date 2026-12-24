@@ -25,6 +25,10 @@ class AgentSettings:
     #: 执行档位：read_only / approval / full。空 = 未配置（按默认档位处理）。
     #: 这里只做存储，解析与降级在 `permissions.policy.parse_level`（非法值降为只读）。
     permission_level: str = ""
+    #: 记忆模式：auto / manual / off（语义在 `memory.recall`）。空 = 未配置 → auto。
+    memory_mode: str = ""
+    #: 注入总预算（字符）。0 = 未配置 → 用内置默认；分配比例见 `memory.recall`。
+    memory_budget_chars: int = 0
 
 
 @dataclass
@@ -90,7 +94,42 @@ class SettingsResponse(BaseModel):
     git_author_email: str = ""
     #: 当前生效档位（读接口总是给出实际值，不会是空串）
     permission_level: str = "full"
+    #: 当前生效的记忆模式（读接口总是给出实际值，不会是空串）
+    memory_mode: str = "auto"
+    #: 0 表示「未自定义」，用内置默认预算
+    memory_budget_chars: int = 0
     providers: list[ProviderCredentialState]
+
+
+class MemorySettingsRequest(BaseModel):
+    """PUT /internal/user-settings/memory 的请求体。
+
+    与 `PermissionLevelRequest` 同一个理由：记忆面板只关心这两项，让它去回写
+    整份设置（personality / defaultModelId / providers）只是多给了它一次
+    「顺手冲掉别的字段」的机会。
+
+    这里**没有**「不传 = 不改」的语义：面板总是带上两个完整值提交，
+    免得再次出现「空字符串到底是重置还是保留」的歧义。
+    """
+
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+        extra="forbid",
+    )
+
+    user_id: str = ""
+    memory_mode: str = "auto"
+    memory_budget_chars: int = 0
+
+
+class MemorySettingsResponse(BaseModel):
+    """写入后的记忆设置（已归一：非法模式在写侧被拒，不静默降级）。"""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    memory_mode: str
+    memory_budget_chars: int
 
 
 class PermissionLevelRequest(BaseModel):

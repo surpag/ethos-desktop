@@ -1,8 +1,10 @@
-"""S3：文件面板的数据来源必须与执行链同源。
+"""文件面板的数据来源与执行链同源。
 
-绑定态下，面板**不许**在本地读不到时回落去读 `workspace-volumes/{id}`——
-那是另一份数据，用户会以为自己看的是绑定目录。这条链的消费者是 HTTP 接口，
-所以这里用真正的 `TestClient` 走一遍，而不是只测纯函数。
+工作区根唯一：`<data_root>/workspace-volumes/{id}`。面板直读本地磁盘，
+本地没有时回落到沙箱——两者映射的是同一个目录，所以回落不会读到"另一份数据"。
+
+这组用例走真正的 `TestClient`，因为要验证的是 HTTP 层的组合行为
+（归属校验 → 本地直读 → 沙箱回落），不是纯函数。
 """
 
 from __future__ import annotations
@@ -12,17 +14,18 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from edith_backend.config import data_root
+
 USER = "panel-source-user"
 
 
-def _create_bound_workspace(client: TestClient, root: Path, session: str) -> str:
+def _create_workspace(client: TestClient, session: str) -> str:
     created = client.post(
         "/internal/workspaces",
         json={
             "userId": USER,
             # 同一用户下工作区名唯一：用会话名区分，避免测试之间互相撞名
             "name": f"proj-{session}",
-            "localRoot": str(root),
             "sessionId": session,
         },
     )
@@ -30,11 +33,17 @@ def _create_bound_workspace(client: TestClient, root: Path, session: str) -> str
     return created.json()["workspaceId"]
 
 
-def test_panel_lists_bound_directory(client: TestClient, tmp_path: Path) -> None:
-    bound = tmp_path / "proj"
-    bound.mkdir()
-    (bound / "a.txt").write_text("hi", encoding="utf-8")
-    workspace_id = _create_bound_workspace(client, bound, "sess-list")
+def _workspace_dir(workspace_id: str, files: dict[str, str] | None = None) -> Path:
+    root = data_root() / "workspace-volumes" / workspace_id
+    root.mkdir(parents=True, exist_ok=True)
+    for name, content in (files or {}).items():
+        (root / name).write_text(content, encoding="utf-8")
+    return root
+
+
+def test_panel_lists_workspace_directory(client: TestClient) -> None:
+    workspace_id = _create_workspace(client, "sess-list")
+    _workspace_dir(workspace_id, {"a.txt": "hi"})
 
     response = client.get(
         "/internal/sandbox/files",
@@ -48,41 +57,26 @@ def test_panel_lists_bound_directory(client: TestClient, tmp_path: Path) -> None
     assert [entry["name"] for entry in response.json()["entries"]] == ["a.txt"]
 
 
-def test_panel_409_when_bound_root_disappears(
-    client: TestClient, tmp_path: Path
-) -> None:
-    """绑定目录被移动/删除：面板报错，**不显示旧副本**。
-
-    改造前这里返回 200 + `workspace-volumes/{id}` 的内容。那条静默回落
-    正是 P0-2 要消灭的：用户看到的是旧数据，而且没有任何提示。
-    """
-    bound = tmp_path / "gone-proj"
-    bound.mkdir()
-    (bound / "old.txt").write_text("stale", encoding="utf-8")
-    workspace_id = _create_bound_workspace(client, bound, "sess-gone")
-
-    shutil.rmtree(bound)
+def test_panel_reads_workspace_file_content(client: TestClient) -> None:
+    workspace_id = _create_workspace(client, "sess-read")
+    _workspace_dir(workspace_id, {"note.md": "# hello"})
 
     response = client.get(
-        "/internal/sandbox/files",
+        "/internal/sandbox/files/content",
         params={
             "userId": USER,
-            "sessionId": "sess-gone",
-            "path": f"workspace/{workspace_id}",
+            "sessionId": "sess-read",
+            "path": f"workspace/{workspace_id}/note.md",
         },
     )
-    assert response.status_code == 409, response.text
-    body = response.json()
-    assert body["type"] == "workspace_unavailable"
-    assert "不可用" in body["message"]
+    assert response.status_code == 200, response.text
+    assert response.json()["content"] == "# hello"
 
 
-def test_panel_404_when_bound_file_missing(client: TestClient, tmp_path: Path) -> None:
-    """绑定态下文件不存在就是不存在——回落到沙箱只会读到另一份数据。"""
-    bound = tmp_path / "proj-404"
-    bound.mkdir()
-    (bound / "a.txt").write_text("hi", encoding="utf-8")
-    workspace_id = _create_bound_workspace(client, bound, "sess-404")
+def test_panel_404_when_file_missing(client: TestClient) -> None:
+    """文件不存在就是不存在（404），不是"去别处找找"。"""
+    workspace_id = _create_workspace(client, "sess-404")
+    _workspace_dir(workspace_id, {"a.txt": "hi"})
 
     response = client.get(
         "/internal/sandbox/files/content",
@@ -96,19 +90,23 @@ def test_panel_404_when_bound_file_missing(client: TestClient, tmp_path: Path) -
     assert response.json()["type"] == "file_not_found"
 
 
-def test_panel_reads_bound_file_content(client: TestClient, tmp_path: Path) -> None:
-    bound = tmp_path / "proj-read"
-    bound.mkdir()
-    (bound / "note.md").write_text("# hello", encoding="utf-8")
-    workspace_id = _create_bound_workspace(client, bound, "sess-read")
+def test_panel_recovers_after_directory_removed(client: TestClient) -> None:
+    """目录被删不是"工作区坏了"：新工作区本来就没有目录，沙箱会按需重建。
+
+    这与「绑定目录消失必须报错」是两种不同的语义——那里权威根在用户手上，
+    这里由我们自己管理，重建是安全的。
+    """
+    workspace_id = _create_workspace(client, "sess-gone")
+    root = _workspace_dir(workspace_id, {"a.txt": "hi"})
+    shutil.rmtree(root)
 
     response = client.get(
-        "/internal/sandbox/files/content",
+        "/internal/sandbox/files",
         params={
             "userId": USER,
-            "sessionId": "sess-read",
-            "path": f"workspace/{workspace_id}/note.md",
+            "sessionId": "sess-gone",
+            "path": f"workspace/{workspace_id}",
         },
     )
     assert response.status_code == 200, response.text
-    assert response.json()["content"] == "# hello"
+    assert response.json()["entries"] == []

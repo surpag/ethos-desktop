@@ -37,6 +37,13 @@ def client(tmp_path_factory) -> TestClient:
     previous_allow = os.environ.get(isolation.UNSAFE_HOST_ENV)
     os.environ[isolation.BACKEND_ENV] = "host"
     os.environ[isolation.UNSAFE_HOST_ENV] = "1"
+
+    # 记忆抽取会在 run 结束后真的调一次模型（Judge）。测试里统一关掉：
+    # 否则每个 run.completed 的用例都会起一个后台任务去连不存在的供应商，
+    # 既慢又会在退出 drain 时留下噪声。需要验抽取的用例直接构造
+    # `MemoryExtractor`（见 tests/test_memory_extraction.py），不走这个开关。
+    previous_extraction = os.environ.get("EDITH_MEMORY_EXTRACTION_ENABLED")
+    os.environ["EDITH_MEMORY_EXTRACTION_ENABLED"] = "0"
     isolation.reset()
     try:
         with TestClient(app) as c:
@@ -48,6 +55,7 @@ def client(tmp_path_factory) -> TestClient:
             ("ETHOS_DATA_DIR", previous_root),
             (isolation.BACKEND_ENV, previous_backend),
             (isolation.UNSAFE_HOST_ENV, previous_allow),
+            ("EDITH_MEMORY_EXTRACTION_ENABLED", previous_extraction),
         ):
             if value is None:
                 os.environ.pop(name, None)

@@ -44,7 +44,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import process_store
+from . import jobs, process_store
 
 logger = logging.getLogger(__name__)
 
@@ -721,7 +721,13 @@ class BackgroundRegistry:
         return entry
 
     def list(self, owner: Owner) -> list[BackgroundProcess]:
-        """存活中的登记项；顺手摘掉已退出 / pid 已被复用的条目。"""
+        """存活中的登记项；顺手摘掉已退出 / pid 已被复用的条目。
+
+        摘除动作**必须**同时归档到 Job 记录：这一步是本类里唯一销毁证据的地方，
+        进程是正常结束、崩溃退出还是被外部杀掉，全靠 Job 那条终态区分。只摘不
+        归档，模型看到的就是"列表里没了"，而不是"任务失败了"。
+        """
+        gone: list[int] = []
         with self._lock:
             bucket = self._by_owner.get(owner)
             if not bucket:
@@ -732,6 +738,7 @@ class BackgroundRegistry:
                 if not _still_same(entry):
                     bucket.pop(pid, None)
                     removed = True
+                    gone.append(pid)
                     continue
                 alive.append(entry)
             if not bucket:
@@ -740,7 +747,10 @@ class BackgroundRegistry:
                 # 摘除必须落盘，否则"进程已经退出"这件事只活在内存里，
                 # 下次启动会把它当成可疑孤儿重新报一遍。
                 self._persist_locked()
-            return alive
+        # 归档放在锁外：Job 侧有自己的线程锁与文件锁，嵌套进来只会拉长临界区。
+        for pid in gone:
+            jobs.mark_gone(owner, pid)
+        return alive
 
     def kill(self, owner: Owner, pid: int) -> BackgroundProcess:
         """终结本会话登记的 pid。未登记或有归属问题一律拒绝，**不做盲杀**。"""
@@ -781,6 +791,9 @@ class BackgroundRegistry:
             raise ProcessNotOwned(
                 f"pid {pid} 在终结前身份已变化（进程退出或 pid 被复用），未执行结束操作。"
             )
+        # 主动终止的退出码不可信（Windows 上 taskkill 常回 1），状态以 STOPPED 为准；
+        # `finish` 的"终态不覆盖"规则保证它不会把已经写入的真实退出码冲掉。
+        jobs.mark_stopped(owner, pid)
         return entry
 
     def release(self, owner: Owner) -> int:
@@ -795,6 +808,10 @@ class BackgroundRegistry:
                 terminate_verified(
                     entry.pid, create_time=entry.create_time, image=entry.executable
                 )
+            # 回收意味着这个会话的后台任务到此为止：即使进程已经先一步退出，
+            # Job 也应落在 stopped（`mark_stopped` 不会碰已有终态，所以
+            # reap 先写入的真实退出码不会被冲掉）。
+            jobs.mark_stopped(owner, entry.pid)
         if entries:
             # 回收是一个有后果的动作（进程被杀、文件句柄释放）。删会话时如果
             # 进程数量对不上，这条日志是唯一能回答"是谁带走了它"的地方。
@@ -1144,11 +1161,18 @@ registry = BackgroundRegistry()
 _reapers: set[asyncio.Task] = set()
 
 
-async def _wait_quietly(proc: object, on_exit: Callable[[], None] | None = None) -> None:
+async def _wait_quietly(
+    proc: object, on_exit: Callable[[int | None], None] | None = None
+) -> None:
     exited = False
+    exit_code: int | None = None
     try:
         await proc.wait()  # type: ignore[attr-defined]
         exited = True
+        # `wait()` 返回后 `returncode` 才可用。它是后台任务**唯一可信**的退出码
+        # 来源：台账只认 pid，不保存执行结果。
+        raw_code = getattr(proc, "returncode", None)
+        exit_code = raw_code if isinstance(raw_code, int) else None
     except asyncio.CancelledError:
         raise
     except (RuntimeError, OSError):
@@ -1158,15 +1182,20 @@ async def _wait_quietly(proc: object, on_exit: Callable[[], None] | None = None)
     # 等于把还在跑的服务掐掉。
     if exited and on_exit is not None:
         try:
-            on_exit()
+            on_exit(exit_code)
         except Exception:  # pragma: no cover - 收尾失败不影响业务
             logger.debug("background_on_exit_failed", exc_info=True)
 
 
-def reap(proc: object, on_exit: Callable[[], None] | None = None) -> None:
+def reap(
+    proc: object, on_exit: Callable[[int | None], None] | None = None
+) -> None:
     """后台监听进程退出。
 
-    目的不是拿退出码（台账只认 pid），而是修三个真实问题：
+    除了原有三件事（回收 zombie、正常收尾 transport、退出后删启动脚本），
+    现在**还要把退出码交出去**：`on_exit` 的第一个参数是 `proc.returncode`，
+    拿不到时为 `None`。刻意不用"无参回调 + 调用方自己猜"：`returncode` 只在
+    `wait()` 之后可用，离开这个函数就再没有可信来源了。
 
     1. POSIX 上父进程不 `wait` 会留下 zombie，进程数随会话增长；
     2. `asyncio.Process` 的 transport 只有在 `wait()` 返回后才正常收尾。不等待的

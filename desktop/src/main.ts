@@ -2,7 +2,17 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { BrowserWindow, Menu, Tray, app, dialog, nativeImage, shell } from "electron";
+import {
+  BrowserWindow,
+  Menu,
+  Tray,
+  app,
+  dialog,
+  ipcMain,
+  nativeImage,
+  shell,
+  type OpenDialogOptions,
+} from "electron";
 
 import { BrowserManager } from "./main/browser/browser-manager";
 import { registerBrowserIpc } from "./main/browser/browser-ipc";
@@ -113,6 +123,34 @@ function attachBrowser(win: BrowserWindow): void {
   browserIpcDispose = registerBrowserIpc(win, manager);
   // RPC 服务在 backend 启动前就已监听，这里把真正的管理器接上。
   browserRpc?.attach(manager);
+}
+
+/**
+ * 目录选择：把「弹系统对话框」单独开一条 IPC。
+ *
+ * 为什么不并进 `browser:command`：那条通道的服务对象是内置浏览器，方法白名单
+ * 与它一一对应。把文件系统对话框塞进去，等于让「网页操作」这一能力面顺手带上
+ * 「读取任意目录路径」，以后想单独收紧其中一边就没法做了。
+ *
+ * 这条通道只返回一个绝对路径字符串，**不读内容、不列目录**；路径是否可用由
+ * 后端在创建工作区时校验。
+ *
+ * handler 不闭包捕获窗口：窗口会被重建（渲染进程崩溃后 `showWindow` 会再建一个），
+ * 捕获旧窗口会让对话框挂在已销毁的对象上。`fromWebContents` 每次按发起方定位。
+ */
+function registerFilesIpc(): void {
+  ipcMain.handle("files:pick-directory", async (event) => {
+    const options: OpenDialogOptions = {
+      title: "选择要引用的项目目录",
+      buttonLabel: "引用此目录",
+      properties: ["openDirectory"],
+    };
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    const result = parent
+      ? await dialog.showOpenDialog(parent, options)
+      : await dialog.showOpenDialog(options);
+    return result.canceled ? "" : (result.filePaths[0] ?? "");
+  });
 }
 
 function showWindow(): void {
@@ -300,6 +338,7 @@ async function bootstrap(): Promise<void> {
     window = win;
     // 浏览器必须在窗口建好之后初始化：视图要挂到 win.contentView 上。
     attachBrowser(win);
+    registerFilesIpc();
     tray = createTray();
     ready = true;
   } catch (error) {

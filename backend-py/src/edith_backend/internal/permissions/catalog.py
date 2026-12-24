@@ -33,7 +33,11 @@ TOOL_CAPABILITIES: dict[str, frozenset[Capability]] = {
     # ---- sandbox：文件 ----
     "sandbox_list_files": _F({Capability.READ}),
     "sandbox_read_file": _F({Capability.READ}),
+    "sandbox_grep": _F({Capability.READ}),
     "sandbox_write_file": _F({Capability.WRITE}),
+    # 局部编辑与整篇覆盖是同一个后果（改用户磁盘上的文件），能力声明保持一致：
+    # 分档给它们不同待遇，只会让模型绕去写整篇来规避限制。
+    "sandbox_edit_file": _F({Capability.WRITE}),
     "sandbox_make_directory": _F({Capability.WRITE}),
     "sandbox_move_path": _F({Capability.WRITE}),
     "sandbox_delete_path": _F({Capability.WRITE}),
@@ -44,11 +48,22 @@ TOOL_CAPABILITIES: dict[str, frozenset[Capability]] = {
     "sandbox_run_command": _F(
         {Capability.EXEC, Capability.WRITE, Capability.EXTERNAL}
     ),
+    # 与 `sandbox_run_command` 同一实现（前台/后台超集），能力必须完全一致：
+    # 少标一项，就等于给"换一个工具名"开了一条绕过策略的路。
+    "run_shell": _F(
+        {Capability.EXEC, Capability.WRITE, Capability.EXTERNAL}
+    ),
     "sandbox_start_process": _F(
         {Capability.EXEC, Capability.WRITE, Capability.EXTERNAL}
     ),
     "sandbox_list_processes": _F({Capability.READ}),
     "sandbox_kill_process": _F({Capability.EXEC}),
+    # 后台任务管理：查状态/等待/列任务与「仅看」同风险，但**不能声明成纯 READ**。
+    # 只读工具会进 run 级结果缓存（key = 工具名 + 参数），`status` 第二次调用会
+    # 命中缓存、拿回上一次的 `running`，模型据此会以为任务还没结束——这正是
+    # `browser_get_page_snapshot` 踩过的坑（见下方注释）。加 METADATA 让它不进缓存，
+    # 同时在只读档/审批档仍然放行。`stop` 由 `_refine_shell_job` 单独提升为 EXEC。
+    "shell_job": _F({Capability.READ, Capability.METADATA}),
     # ---- sandbox：git ----
     # git 是唯一「看一眼子命令才知道能干什么」的工具，由 refine_git 定能力。
     "git": _F({Capability.WRITE}),
@@ -135,12 +150,31 @@ def _refine_git(base: frozenset[Capability], arguments: dict) -> frozenset[Capab
     return _F({Capability.WRITE, Capability.EXEC, Capability.EXTERNAL})
 
 
+def _refine_shell_job(
+    base: frozenset[Capability], arguments: dict
+) -> frozenset[Capability]:
+    """`stop` 会终止我们自己起的进程，属执行而非观察。
+
+    其余动作（status / wait / list）沿用基础能力——它们含 `METADATA`，因此
+    既不会进只读缓存（状态必须新鲜），又能在只读档使用。未知动作按最宽假设：
+    执行层会拒绝它，但裁决发生在执行之前，不能靠执行层兜底。
+    """
+    action = str(arguments.get("action") or "").strip().lower()
+    if action == "stop":
+        return _F({Capability.EXEC})
+    if action in {"status", "wait", "logs", "list"}:
+        return base
+    return _F({Capability.WRITE, Capability.EXEC, Capability.EXTERNAL})
+
+
 _REFINERS = {
     "sandbox_write_file": _refine_skills_paths,
+    "sandbox_edit_file": _refine_skills_paths,
     "sandbox_make_directory": _refine_skills_paths,
     "sandbox_move_path": _refine_skills_paths,
     "sandbox_delete_path": _refine_skills_paths,
     "git": _refine_git,
+    "shell_job": _refine_shell_job,
 }
 
 

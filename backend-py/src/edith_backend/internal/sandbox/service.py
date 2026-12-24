@@ -38,15 +38,6 @@ class Service:
         self._workspaces = workspaces
         self._workspace_volumes = workspace_volumes
 
-    async def _load_sandbox_id(self, user_id: str, session_id: str) -> str | None:
-        cursor = await self._db.execute(
-            "SELECT sandbox_id FROM user_sandboxes WHERE user_id = ? AND session_id = ?",
-            (user_id, session_id),
-        )
-        row = await cursor.fetchone()
-        await cursor.close()
-        return row["sandbox_id"] if row else None
-
     async def session_workspace_id(self, user_id: str, session_id: str) -> str:
         """会话绑定的工作区 id；普通对话（未选工作区）返回空串。
 
@@ -83,9 +74,9 @@ class Service:
         走一次解析只是多一次 resolve。归属校验仍然要做：路径里的 workspace_id
         必须属于当前用户，否则交给沙箱（HTTP 层再判越权）。
 
-        返回 `LocalLookup` 而不是 `Path | None`：绑定目录不可用时必须是
-        `UNAVAILABLE`，让调用方报错而不是回落读旧副本。`None` 分不清
-        「不是工作区路径」和「绑定目录没了」——这两件事的处置完全相反。
+        返回 `LocalLookup` 而不是 `Path | None`：`None` 分不清「不是工作区路径」
+        与「工作区路径但目录还没建」。前者交给沙箱，后者回落到沙箱后由它按需创建
+        ——目前处置相同，但压成一个值之后就没人能再加第三种情况。
         """
         if self._workspace_volumes is None:
             return LocalLookup(LocalLookupKind.SANDBOX)
@@ -95,8 +86,6 @@ class Service:
             record = await self._workspaces.get(user_id, workspace_id)
             if record is None:
                 return LocalLookup(LocalLookupKind.SANDBOX)
-            # 懒绑定：DB 里记了 local_root 的工作区（用户选择的已有目录）在这里注册
-            await self._workspace_volumes.load_and_bind_local_root(user_id, workspace_id)
         backend = self._workspace_volumes.backend
         return backend.lookup_workspace_path(relative)
 
@@ -122,18 +111,13 @@ class Service:
         sandbox = LocalSandbox.open(user_id, session_id, context=context)
 
         # `user_sandboxes` 仍要记：UI 的沙箱面板和 `existing_workspace` 都读它。
-        existing = await self._load_sandbox_id(user_id, session_id)
-        if existing is None:
-            await self._db.execute(
-                "INSERT INTO user_sandboxes (user_id, session_id, sandbox_id) VALUES (?, ?, ?)",
-                (user_id, session_id, sandbox.sandbox_id),
-            )
-        else:
-            # 目录被外部删过 / sandbox_id 变化：就地更新，不必先删行。
-            await self._db.execute(
-                "UPDATE user_sandboxes SET sandbox_id = ?, updated_at = CURRENT_TIMESTAMP "
-                "WHERE user_id = ? AND session_id = ?",
-                (sandbox.sandbox_id, user_id, session_id),
-            )
+        # 单条 upsert 落库：先查后插/改在并发首次初始化时会同时判定"不存在"，
+        # 后到的 INSERT 撞主键（UNIQUE constraint failed）。
+        await self._db.execute(
+            "INSERT INTO user_sandboxes (user_id, session_id, sandbox_id) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id, session_id) DO UPDATE SET "
+            "sandbox_id = excluded.sandbox_id, updated_at = CURRENT_TIMESTAMP",
+            (user_id, session_id, sandbox.sandbox_id),
+        )
         await self._db.commit()
         return sandbox

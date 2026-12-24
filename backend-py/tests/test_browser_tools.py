@@ -18,7 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from edith_backend.internal.browser.service import BrowserService
-from edith_backend.internal.browser.tools import BrowserToolSet
+from edith_backend.internal.browser.tools import BrowserToolSet, browser_error_result
+from edith_backend.internal.browser.types import BrowserRpcError
 from edith_backend.internal.permissions import catalog
 from edith_backend.internal.permissions.types import Capability
 
@@ -196,6 +197,33 @@ def test_open_url_missing_argument_is_self_healable() -> None:
     assert result["retryable"] is True
     assert result["code"] == "invalid_arguments"
     assert "url" in result["suggestion"] or "参数" in result["suggestion"]
+
+
+def test_open_url_description_documents_auto_panel_and_tab() -> None:
+    """描述必须告诉模型「面板会自己展开、标签页会自己建」。
+
+    这条断言是行为的护栏：一旦描述退回「请用户先打开浏览器」，模型就会在
+    零标签页时停下来问用户，而不是直接调用工具。
+    """
+    definitions = {item["function"]["name"]: item for item in _toolset().tool_definitions()}
+    description = definitions["browser_open_url"]["function"]["description"]
+    assert "展开" in description
+    assert "标签页" in description
+    assert "请用户" not in description
+
+
+def test_no_active_tab_suggestion_points_back_to_open_url() -> None:
+    """零标签页是可自救状态：建议必须指向 browser_open_url，而不是让用户动手。"""
+    payload = json.loads(
+        browser_error_result(
+            "browser_open_url",
+            BrowserRpcError("no_active_tab", "当前没有可用的标签页"),
+        )
+    )
+    assert payload["kind"] == "command_error"
+    assert payload["retryable"] is True
+    assert "browser_open_url" in payload["suggestion"]
+    assert "让用户" not in payload["suggestion"]
 
 
 def test_snapshot_returns_observation_and_refs(rpc: dict) -> None:

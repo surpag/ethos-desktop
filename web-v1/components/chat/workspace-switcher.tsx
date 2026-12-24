@@ -3,20 +3,10 @@
 import { Check, ChevronDown, Folder, FolderPlus, LoaderCircle, Trash2 } from "lucide-react";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 
+import { pickLocalDirectory } from "@/lib/browser/bridge";
 import { uploadWorkspaceFiles, filterWorkspaceFiles, type WorkspaceUploadFile } from "@/lib/sandbox/files";
 
 const STORAGE_KEY = "ethos.workspaceId";
-
-// 从本地绝对路径取末级目录名（用于绑定本地目录时自动填充工作区名称）
-function localDirName(path: string): string {
-  return (
-    path
-      .trim()
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .pop() ?? ""
-  );
-}
 
 type Workspace = {
   workspaceId: string;
@@ -24,10 +14,17 @@ type Workspace = {
   metadata?: {
     folderName?: string;
     fileCount?: number;
+    /** 引用型工作区：被引用的宿主目录（不复制文件）。 */
+    localRoot?: string;
   };
-  // 方案 B：绑定的本地绝对目录（空 = 未绑定，走云端副本）
-  localRoot?: string;
 };
+
+/** 取路径最后一段：Windows 上带 `\`，两种分隔符都要认。 */
+function baseName(path: string): string {
+  const text = path.replace(/[\\/]+$/, "");
+  const index = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"));
+  return index >= 0 ? text.slice(index + 1) || text : text;
+}
 
 type Props = {
   workspaceId: string | null;
@@ -39,13 +36,8 @@ type CreateState = {
   name: string;
   files: File[];
   workspaceId?: string; // 已创建但上传失败时保留，供重试
-  // 方案 B：创建方式。upload = 选择文件夹上传快照；bind = 绑定本地绝对目录（后端直读直写）
-  mode?: "upload" | "bind";
-  localRoot?: string;
-  // 绑定已有工作区时：是否把旧副本（未绑定期间的产物）合并过来。默认关，避免整棵搬平。
-  mergeExisting?: boolean;
-  // 绑定已有工作区时填其 id（此时不需要名称/上传，只补 localRoot）
-  targetWorkspaceId?: string;
+  /** 引用型：宿主绝对路径。有值时跳过上传，由后端建目录联接。 */
+  sourcePath?: string;
 };
 
 // 本次新增：暴露 handle 让 chat-page 触发文件选择（侧边栏"+ 添加工作区"按钮复用此能力）
@@ -89,8 +81,16 @@ export const WorkspaceSwitcher = forwardRef<WorkspaceSwitcherHandle, Props>(func
 
   const active = workspaces.find((w) => w.workspaceId === workspaceId) ?? null;
 
-  function triggerFilePicker() {
+  async function triggerFilePicker() {
     setMessage("");
+    // 桌面端：系统对话框直接给目录绝对路径，零拷贝引用，不用枚举也不上传。
+    // 浏览器里拿不到目录路径，只能退回 webkitdirectory 枚举 —— 那个流程慢是
+    // 结构性的（每个文件都得走一次 multipart），不是可优化项。
+    const picked = await pickLocalDirectory();
+    if (picked) {
+      setCreate({ name: baseName(picked), files: [], sourcePath: picked });
+      return;
+    }
     inputRef.current?.click();
   }
 
@@ -114,108 +114,33 @@ export const WorkspaceSwitcher = forwardRef<WorkspaceSwitcherHandle, Props>(func
       setMessage("请选择文件夹（当前浏览器可能不支持文件夹上传）。");
       return;
     }
-    setCreate({ name: folderName, files, mode: "upload" });
-  }
-
-  // 方案 B：打开「绑定本地目录」表单——不选文件夹，直接填本地绝对路径
-  function startBindLocal() {
-    setMessage("");
-    setOpen(false);
-    setCreate({ name: "", files: [], mode: "bind", localRoot: "" });
-  }
-
-  // 方案 B：把「当前已有工作区」绑定到本地目录（无需重建工作区）
-  // 典型场景：工作区是早前"选文件夹上传"创建的，卷里多一层 Data/，后端会自动探测前缀
-  function startBindCurrent() {
-    if (!workspaceId) return;
-    const current = workspaces.find((w) => w.workspaceId === workspaceId);
-    if (!current) return;
-    setMessage("");
-    setOpen(false);
-    setCreate({
-      name: current.name,
-      files: [],
-      mode: "bind",
-      localRoot: "",
-      targetWorkspaceId: workspaceId,
-    });
+    setCreate({ name: folderName, files });
   }
 
   async function createWorkspace() {
     if (!create || uploading) return;
     const name = create.name.trim();
 
-    // ===== 方案 B：绑定本地目录（不上传文件，后端直接以该目录为存储根）=====
-    if (create.mode === "bind") {
-      const localRoot = (create.localRoot ?? "").trim();
-      if (!localRoot) {
-        setMessage("请填写本地目录的绝对路径。");
-        return;
-      }
-      const targetId = create.targetWorkspaceId;
-      if (!targetId && !name) {
-        setMessage("请填写工作区名称。");
-        return;
-      }
+    if (!name) return;
+
+    // 引用型：创建记录 + 目录联接由后端一次完成，前端不碰任何文件字节。
+    // 8 万个文件在这里也只是一次 POST。
+    if (create.sourcePath) {
       setUploading(true);
       setMessage("");
       try {
-        if (targetId) {
-          // 已有工作区：只补绑定，不新建
-          const response = await fetch(
-            `/api/workspaces/${encodeURIComponent(targetId)}/bind-local-root`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                localRoot,
-                mergeExisting: create.mergeExisting === true,
-              }),
-            },
-          );
-          if (!response.ok) {
-            const body = (await response.json().catch(() => null)) as { message?: string } | null;
-            setMessage(body?.message ?? "绑定失败：请检查路径是否存在、是否在白名单内。");
-            return;
-          }
-          const result = (await response.json()) as {
-            workspaceId: string;
-            localRoot: string;
-            localRootPrefix?: string;
-            mergedFiles?: number;
-            unmergedFiles?: number;
-          };
-          setWorkspaces((current) =>
-            current.map((w) =>
-              w.workspaceId === targetId ? { ...w, localRoot: result.localRoot } : w,
-            ),
-          );
-          setCreate(null);
-          setOpen(false);
-          setMessage(
-            [
-              `已绑定：${result.localRoot}`,
-              result.localRootPrefix ? `映射 ${result.localRootPrefix}/` : "",
-              result.mergedFiles ? `已合并 ${result.mergedFiles} 个旧文件` : "",
-              result.unmergedFiles
-                ? `另有 ${result.unmergedFiles} 个旧文件未合并（如需要，可再次绑定并勾选「合并存量文件」）`
-                : "",
-            ]
-              .filter(Boolean)
-              .join("，"),
-          );
-          onWorkspacesChanged?.();
-          return;
-        }
-        // 新建工作区并绑定目录
         const response = await fetch("/api/workspaces", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, localRoot, metadata: { folderName: name } }),
+          body: JSON.stringify({
+            name,
+            metadata: { folderName: name, localRoot: create.sourcePath },
+            sourcePath: create.sourcePath,
+          }),
         });
         if (!response.ok) {
           const body = (await response.json().catch(() => null)) as { message?: string } | null;
-          setMessage(body?.message ?? "绑定失败：请检查路径是否存在、是否在白名单内。");
+          setMessage(body?.message ?? "创建工作区失败。");
           return;
         }
         const workspace = (await response.json()) as Workspace;
@@ -225,13 +150,13 @@ export const WorkspaceSwitcher = forwardRef<WorkspaceSwitcherHandle, Props>(func
         localStorage.setItem(STORAGE_KEY, workspace.workspaceId);
         onSelect(workspace.workspaceId);
         onWorkspacesChanged?.();
+      } catch {
+        setMessage("创建工作区失败（无法连接本地服务）。");
       } finally {
         setUploading(false);
       }
       return;
     }
-
-    if (!name) return;
 
     // 1. 创建空工作区（metadata 只记文件夹名，文件数由后端上传后更新）
     let workspaceId = create.workspaceId;
@@ -357,20 +282,14 @@ export const WorkspaceSwitcher = forwardRef<WorkspaceSwitcherHandle, Props>(func
                 <Folder className="size-3.5 shrink-0 text-muted" />
                 <span className="flex min-w-0 flex-col">
                   <span className="truncate">{workspace.name}</span>
-                  {workspace.localRoot && (
-                    <span
-                      className="max-w-40 truncate text-[10px] leading-3 text-faint"
-                      title={workspace.localRoot}
-                    >
-                      本地 · {workspace.localRoot}
-                    </span>
-                  )}
                 </span>
               </span>
               <span className="flex shrink-0 items-center gap-1.5">
-                {typeof workspace.metadata?.fileCount === "number" && (
+                {typeof workspace.metadata?.fileCount === "number" ? (
                   <span className="text-[11px] text-faint">{workspace.metadata.fileCount} 文件</span>
-                )}
+                ) : workspace.metadata?.localRoot ? (
+                  <span className="text-[11px] text-faint">本地目录</span>
+                ) : null}
                 {workspace.workspaceId === workspaceId && (
                   <Check className="size-3.5 text-accent" />
                 )}
@@ -386,24 +305,6 @@ export const WorkspaceSwitcher = forwardRef<WorkspaceSwitcherHandle, Props>(func
             <FolderPlus className="size-3.5" />
             添加工作区…
           </button>
-          <button
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-accent transition-colors hover:bg-surface-subtle"
-            type="button"
-            onClick={startBindLocal}
-          >
-            <Folder className="size-3.5" />
-            新建并绑定本地目录…
-          </button>
-          {active && !active.localRoot && (
-            <button
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-accent transition-colors hover:bg-surface-subtle"
-              type="button"
-              onClick={startBindCurrent}
-            >
-              <Folder className="size-3.5" />
-              绑定「{active.name}」到本地目录…
-            </button>
-          )}
           {workspaceId && (
             <button
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-danger transition-colors hover:bg-surface-subtle"
@@ -419,90 +320,31 @@ export const WorkspaceSwitcher = forwardRef<WorkspaceSwitcherHandle, Props>(func
 
       {create && (
         <div className="absolute bottom-12 left-0 z-30 min-w-64 rounded-xl border border-border bg-surface p-3 shadow-lg">
-          <p className="text-xs font-medium text-ink">
-            {create.targetWorkspaceId
-              ? `绑定「${create.name}」到本地目录`
-              : create.mode === "bind"
-                ? "新建并绑定本地目录"
-                : "创建工作区"}
-          </p>
-          {create.targetWorkspaceId ? (
+          <p className="text-xs font-medium text-ink">创建工作区</p>
+          {create.sourcePath ? (
             <p className="mt-1 text-[11px] leading-5 text-muted">
-              填写该工作区对应的本机目录绝对路径；绑定后 Agent 的读写直接落在该目录。
-              默认不搬运旧产物，绑定后会提示还有多少个旧文件未合并。
-            </p>
-          ) : create.mode === "bind" ? (
-            <p className="mt-1 text-[11px] leading-5 text-muted">
-              填写本机目录的绝对路径，Agent 将直接读写该目录（不再只写云端副本）。
+              将引用本地目录 <span className="break-all text-ink">{create.sourcePath}</span>
+              ，<span className="font-medium text-ink">不会复制任何文件</span>。模型会直接读写这个目录，删除工作区只解除引用。
             </p>
           ) : (
             <p className="mt-1 text-[11px] leading-5 text-muted">
-              检测到文件夹 {create.name}，包含 {create.files.length} 个文件
-              {create.workspaceId ? "（文件将上传到云端工作区）" : "（文件将真实上传到云端）"}。
+              检测到文件夹 {create.name}，包含 {create.files.length} 个文件（文件将上传到工作区目录）。
             </p>
           )}
-          {!create.targetWorkspaceId && (
-            <input
-              className="ui-field mt-2 h-8 w-full px-2.5 text-xs"
-              placeholder="工作区名称"
-              value={create.name}
-              disabled={uploading}
-              autoFocus={create.mode !== "bind"}
-              onChange={(event) => setCreate({ ...create, name: event.target.value })}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  void createWorkspace();
-                }
-              }}
-            />
-          )}
-          {create.mode === "bind" && (
-            <input
-              className="ui-field mt-2 h-8 w-full px-2.5 text-xs"
-              placeholder="本地目录绝对路径，如 D:\\agent\\Data"
-              value={create.localRoot ?? ""}
-              disabled={uploading}
-              autoFocus
-              spellCheck={false}
-              onChange={(event) => {
-                const localRoot = event.target.value;
-                setCreate((current) => {
-                  if (!current) return current;
-                  const prevAuto = localDirName(current.localRoot ?? "");
-                  const nextAuto = localDirName(localRoot);
-                  // 名称未被手动改过时，随目录名自动填充
-                  const name =
-                    !current.name || current.name === prevAuto ? nextAuto : current.name;
-                  return { ...current, localRoot, name };
-                });
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  void createWorkspace();
-                }
-              }}
-            />
-          )}
-          {create.mode === "bind" && create.targetWorkspaceId && (
-            <label className="mt-2 flex items-start gap-2 text-[11px] leading-4 text-muted">
-              <input
-                type="checkbox"
-                className="mt-0.5 size-3.5 shrink-0"
-                checked={create.mergeExisting === true}
-                disabled={uploading}
-                onChange={(event) =>
-                  setCreate((current) =>
-                    current ? { ...current, mergeExisting: event.target.checked } : current,
-                  )
-                }
-              />
-              <span>
-                合并存量文件：把该工作区旧副本里本机没有的文件复制过来（只新增、不覆盖已有文件）
-              </span>
-            </label>
-          )}
+          <input
+            className="ui-field mt-2 h-8 w-full px-2.5 text-xs"
+            placeholder="工作区名称"
+            value={create.name}
+            disabled={uploading}
+            autoFocus
+            onChange={(event) => setCreate({ ...create, name: event.target.value })}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void createWorkspace();
+              }
+            }}
+          />
           <div className="mt-2 flex justify-end gap-2">
             <button
               className="ui-button-secondary h-7 px-2.5 text-xs"
@@ -521,10 +363,10 @@ export const WorkspaceSwitcher = forwardRef<WorkspaceSwitcherHandle, Props>(func
               {uploading ? (
                 <>
                   <LoaderCircle className="size-3.5 animate-spin" />
-                  {create.mode === "bind" ? "绑定中…" : "上传中…"}
+                  {create.sourcePath ? "创建中…" : "上传中…"}
                 </>
-              ) : create.mode === "bind" ? (
-                "绑定目录"
+              ) : create.sourcePath ? (
+                "引用并创建"
               ) : create.workspaceId ? (
                 "重试上传"
               ) : (

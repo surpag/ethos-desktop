@@ -1,139 +1,115 @@
-"""S1 第一阶段：工作区上下文的探测层与解析层。
+"""工作区根目录的探测与快照。
 
-判据（与 docs/p0-2-s1-plan.md §0 三条裁决一一对应）：
+要锁住的行为（每一条都对应一种曾经踩过的坑）：
 
-| 用例 | 判据 |
+| 契约 | 含义 |
 | --- | --- |
-| 五状态映射 | 每种探测结论只映射到一个状态；`NOT_DIRECTORY` 与 `NOT_EXISTS` 同归 missing |
-| `BOUND_READY` 的边界 | 只代表"当前探测通过"，不承诺后续写入/删除 |
-| 异常态不得回退 | 任何 `BOUND_*` 的 `root` 都是绑定路径；`UNBOUND` 之外的 `root` 绝不会是 Volume |
-| 调用方错误 | 未绑定却给探测 / 有绑定却漏探测 → `BOUND_OFFLINE` + `root=None`，不静默降级 |
-| 两段探测 | `stat` 通过但 `scandir` 无权限 → denied（只测第一步会漏掉这一格） |
-| 不可变 | 快照赋值即抛 `FrozenInstanceError` |
-| 不建目录 | `UNBOUND` 的 `root` 指向 Volume，但构建快照不创建它 |
+| `NOT_CREATED` 可执行 | 新工作区的目录本来就不存在，把它当失败就永远建不出来 |
+| 异常态不回退 | 非目录 / 无权限 / 离线一律 `executable=False`，绝不换一个目录继续跑 |
+| 快照不可变 | run 期间任何人改不到它 |
+| 构建不建目录 | 快照只拼路径；创建归执行链，否则"只读探测"变成有副作用的操作 |
+| `winerror` 优先 | 网络盘掉线在 Windows 上表现为 `FileNotFoundError`，只看异常类型会误判成"不存在" |
 """
 
 from __future__ import annotations
 
 import errno
-from dataclasses import FrozenInstanceError
+import os
 from pathlib import Path
 
 import pytest
 
 from edith_backend.internal.workspace import context as ctx
+from edith_backend.config import data_root
 
 
-class _FakeOSError(OSError):
-    """带上任意 winerror 的 OSError：分类逻辑按属性判断，不依赖所在平台。"""
-
-    def __init__(self, winerror: int) -> None:
-        super().__init__("simulated")
-        self.winerror = winerror
-
-
-class _FakeBadNetPath(FileNotFoundError):
-    """不可达网络路径的真实形状：`FileNotFoundError` + `winerror=53`。
-
-    2026-11-20 对 `\\\\192.0.2.1\\share\\nothing` 实测得到（errno 被映射成 2）。
-    只按异常类型分类会把"盘不见了"报成"目录不存在"。
-    """
-
-    def __init__(self) -> None:
-        super().__init__(2, "bad net path")
-        self.winerror = 53
+def _oserror(exc_type, *, errno_value=None, winerror=None) -> OSError:
+    exc = exc_type(errno_value or 0, "boom")
+    if winerror is not None:
+        exc.winerror = winerror
+    return exc
 
 
-# ---- 状态枚举 ----
+# ---------------------------------------------------------------- 枚举与映射
 
 
-def test_state_values_are_stable_strings() -> None:
-    """值会进日志、事件与错误 payload，改动等于破坏外部契约。"""
-    assert {s.value for s in ctx.BindingState} == {
-        "unbound",
-        "bound_ready",
-        "bound_missing",
-        "bound_denied",
-        "bound_offline",
+def test_states_cover_every_probe_reason() -> None:
+    """映射表是全序的：任何探测结论都有对应状态，不会漏。"""
+    assert set(ctx._STATE_BY_REASON) == set(ctx.ProbeReason)
+    assert {s.value for s in ctx.WorkspaceRootState} == {
+        "ready",
+        "not_created",
+        "not_directory",
+        "denied",
+        "offline",
     }
-
-
-# ---- 解析层（纯函数） ----
 
 
 @pytest.mark.parametrize(
     ("reason", "expected"),
     [
-        (ctx.ProbeReason.OK, ctx.BindingState.BOUND_READY),
-        (ctx.ProbeReason.NOT_EXISTS, ctx.BindingState.BOUND_MISSING),
-        (ctx.ProbeReason.NOT_DIRECTORY, ctx.BindingState.BOUND_MISSING),
-        (ctx.ProbeReason.PERMISSION_DENIED, ctx.BindingState.BOUND_DENIED),
-        (ctx.ProbeReason.DEVICE_UNAVAILABLE, ctx.BindingState.BOUND_OFFLINE),
-        (ctx.ProbeReason.UNEXPECTED, ctx.BindingState.BOUND_OFFLINE),
+        (ctx.ProbeReason.OK, ctx.WorkspaceRootState.READY),
+        # 不存在 ≠ 失败：执行链会创建
+        (ctx.ProbeReason.NOT_EXISTS, ctx.WorkspaceRootState.NOT_CREATED),
+        (ctx.ProbeReason.NOT_DIRECTORY, ctx.WorkspaceRootState.NOT_DIRECTORY),
+        (ctx.ProbeReason.PERMISSION_DENIED, ctx.WorkspaceRootState.DENIED),
+        (ctx.ProbeReason.DEVICE_UNAVAILABLE, ctx.WorkspaceRootState.OFFLINE),
+        (ctx.ProbeReason.UNEXPECTED, ctx.WorkspaceRootState.OFFLINE),
     ],
 )
-def test_state_mapping(reason: ctx.ProbeReason, expected: ctx.BindingState) -> None:
-    record = ctx.BindingRecord("ws1", local_root="C:/bound")
-    assert ctx.resolve_state(record, ctx.RootProbe(reason)) is expected
+def test_state_mapping(reason: ctx.ProbeReason, expected: ctx.WorkspaceRootState) -> None:
+    assert ctx.resolve_state(ctx.RootProbe(reason)) is expected
 
 
-def test_unbound_needs_no_probe() -> None:
-    assert (
-        ctx.resolve_state(ctx.BindingRecord("ws1"), None) is ctx.BindingState.UNBOUND
-    )
+def test_only_ready_and_not_created_are_executable() -> None:
+    for state in ctx.WorkspaceRootState:
+        snapshot = ctx.build_context("ws1", ctx.RootProbe(ctx.ProbeReason.OK))
+        object.__setattr__(snapshot, "state", state)
+        assert snapshot.executable is (
+            state in (ctx.WorkspaceRootState.READY, ctx.WorkspaceRootState.NOT_CREATED)
+        ), state
 
 
-def test_unbound_with_probe_fails_closed() -> None:
-    """未绑定却有探测结果 = 调用方搞错。不能返回 UNBOUND——那会给出 Volume 根。"""
-    record = ctx.BindingRecord("ws1")
-    probe = ctx.RootProbe(ctx.ProbeReason.OK)
-    assert ctx.resolve_state(record, probe) is ctx.BindingState.BOUND_OFFLINE
-    assert ctx.build_context(record, probe, now=1.0).root is None
+# ---------------------------------------------------------------- 错误归类
 
 
-def test_bound_without_probe_fails_closed() -> None:
-    record = ctx.BindingRecord("ws1", local_root="C:/bound")
-    assert ctx.resolve_state(record, None) is ctx.BindingState.BOUND_OFFLINE
-    snapshot = ctx.build_context(record, None, now=1.0)
-    assert snapshot.state is ctx.BindingState.BOUND_OFFLINE
-    # 有绑定记录时 root 仍是绑定路径（供诊断），但不是 Volume
-    assert snapshot.root == "C:/bound"
+def test_winerror_wins_over_exception_type() -> None:
+    """网络盘掉线：`FileNotFoundError` + winerror 53 必须判成 offline，而不是 not_exists。"""
+    exc = _oserror(FileNotFoundError, errno_value=errno.ENOENT, winerror=53)
+    assert ctx._classify_oserror(exc) is ctx.ProbeReason.DEVICE_UNAVAILABLE
+    exc5 = _oserror(PermissionError, errno_value=errno.EACCES, winerror=5)
+    assert ctx._classify_oserror(exc5) is ctx.ProbeReason.PERMISSION_DENIED
 
 
-# ---- 探测层（真实文件系统） ----
+def test_posix_errno_classification() -> None:
+    assert ctx._classify_oserror(_oserror(FileNotFoundError, errno_value=errno.ENOENT)) is ctx.ProbeReason.NOT_EXISTS
+    assert ctx._classify_oserror(_oserror(PermissionError, errno_value=errno.EACCES)) is ctx.ProbeReason.PERMISSION_DENIED
+    assert ctx._classify_oserror(_oserror(OSError, errno_value=errno.EIO)) is ctx.ProbeReason.DEVICE_UNAVAILABLE
+    # 认不出来的错误不猜
+    assert ctx._classify_oserror(_oserror(OSError, errno_value=errno.EINVAL)) is ctx.ProbeReason.UNEXPECTED
 
 
-def test_probe_directory(tmp_path: Path) -> None:
-    probe = ctx.probe_root(tmp_path)
-    assert probe.reason is ctx.ProbeReason.OK
-    assert probe.detail == ""
+# ---------------------------------------------------------------- 真实探测
 
 
-def test_probe_missing_path(tmp_path: Path) -> None:
+def test_probe_existing_directory_is_ok(tmp_path: Path) -> None:
+    assert ctx.probe_root(tmp_path).reason is ctx.ProbeReason.OK
+
+
+def test_probe_missing_path_is_not_exists(tmp_path: Path) -> None:
     probe = ctx.probe_root(tmp_path / "nope")
     assert probe.reason is ctx.ProbeReason.NOT_EXISTS
+    assert "stat" in probe.detail
 
 
 def test_probe_file_is_not_directory(tmp_path: Path) -> None:
-    target = tmp_path / "a.txt"
-    target.write_text("x", encoding="utf-8")
-    probe = ctx.probe_root(target)
-    assert probe.reason is ctx.ProbeReason.NOT_DIRECTORY
-    assert "not a directory" in probe.detail
+    file_path = tmp_path / "file.txt"
+    file_path.write_text("x", encoding="utf-8")
+    assert ctx.probe_root(file_path).reason is ctx.ProbeReason.NOT_DIRECTORY
 
 
-def test_probe_stat_permission_denied(tmp_path: Path, monkeypatch) -> None:
-    def boom(_path):
-        raise PermissionError(errno.EACCES, "denied")
-
-    monkeypatch.setattr(ctx, "_stat", boom)
-    probe = ctx.probe_root(tmp_path)
-    assert probe.reason is ctx.ProbeReason.PERMISSION_DENIED
-    assert probe.detail.startswith("stat:")
-
-
-def test_probe_scandir_permission_denied(tmp_path: Path, monkeypatch) -> None:
-    """stat 通过、scandir 无权限：只测第一步会把它误判成 BOUND_READY。"""
+def test_probe_reports_denied_when_scandir_fails(tmp_path: Path, monkeypatch) -> None:
+    """stat 通过、scandir 被拒：只测第一步会把它误判成 ready。"""
 
     def boom(_path):
         raise PermissionError(errno.EACCES, "denied")
@@ -141,100 +117,46 @@ def test_probe_scandir_permission_denied(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(ctx, "_scandir", boom)
     probe = ctx.probe_root(tmp_path)
     assert probe.reason is ctx.ProbeReason.PERMISSION_DENIED
-    assert probe.detail.startswith("scandir:")
+    assert "scandir" in probe.detail
 
 
-def test_probe_network_error_is_offline(tmp_path: Path, monkeypatch) -> None:
-    def boom(_path):
-        raise _FakeOSError(53)  # ERROR_BAD_NETPATH：找不到网络路径
-
-    monkeypatch.setattr(ctx, "_stat", boom)
-    assert ctx.probe_root(tmp_path).reason is ctx.ProbeReason.DEVICE_UNAVAILABLE
+# ---------------------------------------------------------------- 快照
 
 
-def test_probe_unreachable_network_path_is_offline_not_missing(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """回归：winerror 必须优先于异常类型。
-
-    `FileNotFoundError` + `winerror=53` 是网络盘掉线，不是目录被删；
-    两者对用户是"去检查盘"和"去检查目录"的区别。
-    """
-
-    def boom(_path):
-        raise _FakeBadNetPath()
-
-    monkeypatch.setattr(ctx, "_stat", boom)
-    probe = ctx.probe_root(tmp_path)
-    assert probe.reason is ctx.ProbeReason.DEVICE_UNAVAILABLE
-    assert probe.reason is not ctx.ProbeReason.NOT_EXISTS
-
-
-def test_probe_winerror_not_found_maps_to_missing(tmp_path: Path, monkeypatch) -> None:
-    def boom(_path):
-        raise _FakeOSError(3)  # ERROR_PATH_NOT_FOUND
-
-    monkeypatch.setattr(ctx, "_stat", boom)
-    assert ctx.probe_root(tmp_path).reason is ctx.ProbeReason.NOT_EXISTS
-
-
-def test_probe_unclassifiable_error_is_unexpected(tmp_path: Path, monkeypatch) -> None:
-    def boom(_path):
-        raise OSError(errno.EINVAL, "weird")
-
-    monkeypatch.setattr(ctx, "_stat", boom)
-    assert ctx.probe_root(tmp_path).reason is ctx.ProbeReason.UNEXPECTED
-
-
-# ---- 快照 ----
-
-
-def test_snapshot_is_immutable() -> None:
-    snapshot = ctx.build_context(ctx.BindingRecord("ws1"), None, now=1.0)
-    with pytest.raises(FrozenInstanceError):
-        snapshot.state = ctx.BindingState.BOUND_READY  # type: ignore[misc]
-
-
-def test_unbound_root_is_volume_and_not_created(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("ETHOS_DATA_DIR", str(tmp_path))
-    snapshot = ctx.build_context(ctx.BindingRecord("ws1"), None, now=1.0)
-
-    assert snapshot.state is ctx.BindingState.UNBOUND
-    assert snapshot.root is not None
-    assert snapshot.root.replace("\\", "/").endswith("workspace-volumes/ws1")
-    # 权威根由执行链按需创建（S1 不动这条），快照只拼字符串
+def test_context_root_is_the_managed_workspace_dir(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ETHOS_DATA_DIR", str(tmp_path / "data"))
+    snapshot = ctx.build_context("ws1", ctx.RootProbe(ctx.ProbeReason.NOT_EXISTS, "stat: nope"))
+    assert Path(snapshot.root) == (data_root() / "workspace-volumes" / "ws1").resolve()
+    assert snapshot.virtual_root == "/home/user/workspace/ws1"
+    # 快照只拼路径，不建目录
     assert not Path(snapshot.root).exists()
 
 
-@pytest.mark.parametrize(
-    "reason",
-    [
-        ctx.ProbeReason.NOT_EXISTS,
-        ctx.ProbeReason.NOT_DIRECTORY,
-        ctx.ProbeReason.PERMISSION_DENIED,
-        ctx.ProbeReason.DEVICE_UNAVAILABLE,
-        ctx.ProbeReason.UNEXPECTED,
-    ],
-)
-def test_abnormal_bound_state_never_gets_volume_root(
-    reason: ctx.ProbeReason, tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.setenv("ETHOS_DATA_DIR", str(tmp_path))
-    record = ctx.BindingRecord("ws1", local_root="C:/bound")
-    snapshot = ctx.build_context(record, ctx.RootProbe(reason, "detail"), now=1.0)
-
-    assert snapshot.state is not ctx.BindingState.UNBOUND
-    assert snapshot.root == "C:/bound"
-    assert "workspace-volumes" not in (snapshot.root or "")
-    assert snapshot.detail == "detail"
+def test_context_is_frozen() -> None:
+    snapshot = ctx.build_context("ws1", ctx.RootProbe(ctx.ProbeReason.OK), now=1.0)
+    with pytest.raises(Exception):
+        snapshot.state = ctx.WorkspaceRootState.DENIED  # type: ignore[misc]
+    assert snapshot.captured_at == 1.0
 
 
-def test_snapshot_carries_virtual_root_and_prefix() -> None:
-    record = ctx.BindingRecord("ws1", local_root="C:/bound", prefix="Data")
+def test_unavailable_error_carries_state_and_detail() -> None:
     snapshot = ctx.build_context(
-        record, ctx.RootProbe(ctx.ProbeReason.OK), now=123.0
+        "ws1", ctx.RootProbe(ctx.ProbeReason.PERMISSION_DENIED, "stat: access denied")
     )
-    assert snapshot.virtual_root == "/home/user/workspace/ws1"
-    assert snapshot.prefix == "Data"
-    assert snapshot.captured_at == 123.0
-    assert snapshot.state is ctx.BindingState.BOUND_READY
+    error = ctx.WorkspaceUnavailableError(snapshot)
+    assert "denied" in str(error)
+    assert "access denied" in str(error)
+
+    # 快照之后才失效（目录被移走）：覆盖文案，但状态仍是快照时的
+    later = ctx.WorkspaceUnavailableError(snapshot, "目录在本次执行期间已被移走")
+    assert "已被移走" in str(later)
+    assert later.context.state is ctx.WorkspaceRootState.DENIED
+
+
+def test_workspace_root_dir_is_stable_string(tmp_path: Path, monkeypatch) -> None:
+    """根路径只由 workspace_id 决定，与进程 cwd 无关。"""
+    monkeypatch.setenv("ETHOS_DATA_DIR", str(tmp_path / "data"))
+    before = ctx.workspace_root_dir("ws1")
+    monkeypatch.chdir(tmp_path)
+    assert ctx.workspace_root_dir("ws1") == before
+    assert os.path.isabs(str(before))

@@ -48,7 +48,8 @@ _SELF_HEAL_HINTS: dict[str, str] = {
     "element_not_visible": "元素当前不可见（可能折叠或在懒加载区域）。请滚动页面后重新取快照。",
     "element_disabled": "元素处于禁用状态。请换一个可操作的元素，或先完成前置步骤。",
     "element_changed": "这个位置的内容在取快照之后变了（页面局部刷新）。请重新调用 browser_get_page_snapshot，确认新内容后再操作。",
-    "no_active_tab": "用户当前没有打开任何标签页。请让用户在浏览器面板里打开一个页面后再继续。",
+    "no_active_tab": "当前没有可用的标签页。直接再次调用 browser_open_url 打开目标页面即可"
+    "（会自动创建标签页并展开浏览器面板），无需用户手动展开浏览器。",
     "invalid_arguments": "参数不合法。ref 必须来自最近一次快照，key 只能是允许的按键，direction 只能是 up/down/top/bottom。",
     "stale_page": "页面已经变化，请重新取快照。",
     "user_took_control": "用户刚刚接管了页面（导航/切换标签页）。请稍等一秒，重新调用 browser_get_page_snapshot 确认新页面后再操作；如果用户正在操作，先问是否可以继续。",
@@ -156,8 +157,9 @@ class BrowserToolSet:
         return [
             _tool(
                 "browser_open_url",
-                "在用户当前可见的内置浏览器里打开一个网址（http/https）。"
-                "用户能实时看到页面变化；如果用户没有打开浏览器面板，会提示让你请用户先打开。",
+                "在内置浏览器里打开一个网址（http/https）。"
+                "会自动展开浏览器面板：当前有标签页就复用它，没有就新建一个再导航——"
+                "不需要用户先手动打开浏览器。用户能实时看到页面变化。",
                 {"url": {"type": "string", "description": "完整网址，例如 https://example.com"}},
                 ["url"],
             ),

@@ -25,6 +25,10 @@ class IncomingMessage:
     message: str = ""
     image_ids: list[str] = field(default_factory=list)
     upload_paths: list[str] = field(default_factory=list)
+    #: 本地文件绝对路径（只读引用，不做上传）；见 sandbox/attachments.py
+    attachment_paths: list[str] = field(default_factory=list)
+    #: 用户从工作区目录树里选中的文件（沙箱内虚拟路径）
+    workspace_paths: list[str] = field(default_factory=list)
     model_id: str = ""
     reasoning_option_id: str = ""
     workspace_id: str = ""
@@ -44,6 +48,8 @@ def to_agentrun_request(msg: IncomingMessage, user_id: str, session_id: str) -> 
         message=msg.message,
         image_ids=msg.image_ids,
         upload_paths=msg.upload_paths,
+        attachment_paths=msg.attachment_paths,
+        workspace_paths=msg.workspace_paths,
         model_id=msg.model_id,
         reasoning_option_id=msg.reasoning_option_id,
         workspace_id=msg.workspace_id,

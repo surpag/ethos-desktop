@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -27,8 +28,13 @@ from ..skills.budget import charge_skill_load
 from ..skills.types import SKILL_FILE, SKILLS_PATH
 from ..tools import COMMAND_ERROR, TOOL_FAILURE, command_stderr_hint, tool_error_result
 from ..workspace.context import WorkspaceContext, WorkspaceUnavailableError
+from . import job_guidance, job_logs
+from . import jobs as job_registry
+from .process_guard import reject_global_process_kill
+from .attachments import Attachment, looks_absolute
+from .attachments import registry as attachment_registry
 from . import processes as process_registry
-from .local import LocalSandbox, SandboxPathError
+from .local import EditMatchError, LocalSandbox, SandboxPathError
 from .service import Service
 from .types import FileType
 from .workspace import ALLOWED_BASE_DIRS, WORKSPACE, relative_path, workspace_path
@@ -36,8 +42,36 @@ from .workspace import ALLOWED_BASE_DIRS, WORKSPACE, relative_path, workspace_pa
 logger = logging.getLogger(__name__)
 
 DEFAULT_READ_LINES = 200  # read_file 默认读取行数（按行，替换原 32KB 字节截断）
-DEFAULT_COMMAND_TIMEOUT_MS = 60_000
+#: 默认超时。Windows + ASRT 每条命令都要重新启动隔离层（实测 68–150s 级），
+#: 这不是命令慢而是环境成本；`local.py` 会单独叠加启动宽限，这里的 timeoutMs
+#: 只约束命令本身。默认 3 分钟用于真正卡死时兜底，模型可用 timeoutMs 覆盖（上限 30 分钟）。
+DEFAULT_COMMAND_TIMEOUT_MS = 180_000
+#: 超时下限。模型会凭直觉传 20-30s（"一条 echo 而已"）；启动宽限已由 `local.py`
+#: 单独叠加，下限保护的是命令本身的预算，并在发生钳制时回报实际用值。
+MIN_COMMAND_TIMEOUT_MS = 90_000
+#: 命令超时硬上限（30 分钟）。旧实现允许模型传任意 `timeoutMs`，等于给了一条
+#: "把一轮工具调用卡住一小时"的路径；30 分钟足够跑完整构建与测试。
+MAX_COMMAND_TIMEOUT_MS = 30 * 60 * 1000
 MAX_COMMAND_OUTPUT = 32 * 1024
+#: A/B 实验开关（仅实验用）：`ETHOS_SHELL_BATCH_HINT=0` 时去掉 run_shell 的
+#: “合并小检查/批量验证”引导，作为对照组；默认开启。
+SHELL_BATCH_HINT_ENV = "ETHOS_SHELL_BATCH_HINT"
+SHELL_BATCH_HINT_TEXT = (
+    "隔离会话会在同一策略下复用，但每次 shell 调用仍有往返与输出截断成本："
+    "多个只读检查/探测可以合并成一条命令（`&&`、`;` 或一个脚本）；"
+    "重复的“改一点→构建→截图”验证可合并成一次批处理；合并验证不等于跳过验证。"
+)
+
+
+def _shell_batch_hint() -> str:
+    if os.getenv(SHELL_BATCH_HINT_ENV, "1").strip().lower() in {"0", "false", "off", "no"}:
+        return ""
+    return SHELL_BATCH_HINT_TEXT
+#: `shell_job(action="wait")` 的上限。再长就该靠完成事件（PR4）而不是占着工具调用；
+#: 单次等待超过 30s 时模型自己也说不清"到底等了什么"。
+MAX_JOB_WAIT_MS = 30_000
+#: 等待轮询间隔。服务端睡眠不消耗模型轮次，0.2s 足够让"1 秒的构建"立刻返回。
+JOB_POLL_INTERVAL_S = 0.2
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -87,10 +121,57 @@ def _command_cwd(workspace_id: str) -> str:
     return WORKSPACE.work_path()
 
 
+def _reject_git_program(command: str) -> dict | None:
+    """git 统一走 git 工具。返回拒绝结果，未命中返回 None。
+
+    诚实边界（不要当成安全护栏写进注释以外的地方）：这只是"引导 + 纵深防御"，
+    `bash -c "git push"` 仍能绕过；真正的边界是沙箱内不注入凭据。
+    """
+    program = command.split()[0] if command.split() else ""
+    if program and program.rstrip("/").rsplit("/", 1)[-1] in ("git", "git.exe"):
+        return {
+            "error": "git 请使用 git 工具（受命令白名单 / SSRF / 输出脱敏约束），不要用 shell 直接执行。",
+            "kind": COMMAND_ERROR,
+            "retryable": True,
+            "suggestion": "改用 git 工具，subcommand 可取 status / log / diff / clone 等只读子命令。",
+        }
+    return None
+
+
+def _command_cwd_for(raw: object, workspace_id: str) -> tuple[str, str]:
+    """解析 `run_shell` 的 cwd，返回 `(虚拟路径, 错误说明)`。
+
+    只接受两种写法，其余一律拒绝：
+    1. 空 / `.` → 工作区根（与 `sandbox_run_command` 完全一致）；
+    2. `workspace/{id}/...`（或 `/home/user/...`）内的路径 —— 相对写法按工作区根解析。
+
+    **为什么必须挡住 `..`**：cwd 决定命令的落点，而 shell 不受文件类工具的
+    路径白名单约束。放任 `cwd=../../..` 等于让一个"方便参数"变成越界入口；
+    这里做一次归一化检查，隔离层再兜底一次。
+    """
+    base = _command_cwd(workspace_id)
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text or text == ".":
+        return base, ""
+    if text.startswith("/"):
+        normalized = posixpath.normpath(text)
+        if normalized != WORKSPACE.root and not normalized.startswith(WORKSPACE.root + "/"):
+            return "", f"cwd 越出沙箱根 {WORKSPACE.root}: {raw}"
+        return normalized, ""
+    if ":" in text.split("/")[0]:
+        return "", f"cwd 必须是工作区内的相对路径或 /home/user/... 形式: {raw}"
+    joined = posixpath.normpath(posixpath.join(base, text))
+    base_norm = posixpath.normpath(base)
+    if joined != base_norm and not joined.startswith(base_norm.rstrip("/") + "/"):
+        return "", f"cwd 不能上溯到工作区之外: {raw}"
+    return joined, ""
+
+
 # 需要做工作区路径补全的文件类工具（进程类工具只改 cwd，路径仍按虚拟名称原样传）
 # 本次新增：配合 workspace_id 的「隐式工作区」能力（Web 场景模型无当前目录概念）
 _FILE_TOOLS = {
-    "sandbox_list_files", "sandbox_read_file", "sandbox_write_file",
+    "sandbox_list_files", "sandbox_read_file", "sandbox_grep",
+    "sandbox_write_file", "sandbox_edit_file",
     "sandbox_make_directory", "sandbox_move_path", "sandbox_delete_path",
 }
 
@@ -99,11 +180,15 @@ _FILE_TOOLS = {
 # - 文件类：`workspace_path` 用它判定越权、补全缺省的 ID 段；
 # - 进程类：cwd 要落在工作区根（S4）。漏了这一条，shell 仍以 `work/` 起进程，
 #   与文件工具看两个目录——「刚写完就 cat 不到」正是这么回来的。
-_WORKSPACE_SCOPED_TOOLS = _FILE_TOOLS | {"sandbox_run_command", "sandbox_start_process"}
+_WORKSPACE_SCOPED_TOOLS = _FILE_TOOLS | {
+    "sandbox_run_command",
+    "sandbox_start_process",
+    "run_shell",
+}
 
 # 方案 B（B2/B3）：可能改变沙箱文件内容的工具 → 触发本地↔沙箱增量同步
 _MUTATING_TOOLS = {
-    "sandbox_write_file", "sandbox_run_command",
+    "sandbox_write_file", "sandbox_edit_file", "sandbox_run_command", "run_shell",
     "sandbox_make_directory", "sandbox_move_path", "sandbox_delete_path",
 }
 
@@ -112,14 +197,18 @@ _MUTATING_TOOLS = {
 _PATH_FIELDS: dict[str, tuple[str, ...]] = {
     "sandbox_list_files": ("path",),
     "sandbox_read_file": ("path",),
+    "sandbox_grep": ("path",),
     "sandbox_write_file": ("path",),
+    "sandbox_edit_file": ("path",),
     "sandbox_make_directory": ("path",),
     "sandbox_delete_path": ("path",),
     "sandbox_move_path": ("from", "to"),
 }
 
-# 审计摘要要跳过的"大字段"（文件内容），避免把正文写进日志
-_BULKY_ARG_KEYS = {"content", "data"}
+# 审计摘要要跳过的"大字段"（文件内容），避免把正文写进日志。
+# `old_string` / `new_string` 同样是正文片段：局部编辑的定位串动辄上百行，
+# 原样写进日志既撑爆审计表，也把代码内容散到了日志里。
+_BULKY_ARG_KEYS = {"content", "data", "old_string", "new_string"}
 
 def skill_body_key(raw: object) -> str:
     """若该路径是**某个 Skill 的正文**（`skills/{dir}/SKILL.md`），返回 Skill 目录键。
@@ -145,15 +234,29 @@ def skill_body_key(raw: object) -> str:
 
 
 def _complete_workspace_path(path: str, workspace_id: str) -> str:
-    """把模型传入的路径补全为 workspace/{workspace_id}/... 下。
+    """把模型传入的路径补全成带白名单顶级目录的形式。
 
-    - 空 / '.' → 工作区根
+    - 空 / '.' → 工作区根（无工作区时是 `work/`）
     - 显式顶层目录（uploads/ work/ artifacts/ skills/ workspace/）→ 原样
-    - 其余 → 视为工作区内相对路径，自动补前缀
+    - 其余 → 视为相对路径，自动补前缀
+
+    没有绑定工作区时补 `work/`，**不再原样透传**：透传会让模型最自然的
+    `app.py` 撞上顶级目录白名单（写不进任何文件），而同一个 run 里 shell 的
+    `cat app.py` 却是成功的——两个视图，模型只会把同一个路径重试到熔断。
+    `work/` 正是 `_command_cwd` 在无工作区时给 shell 的 cwd，两边因此一致。
     """
-    if not workspace_id:
-        return path
     relative = (path or "").strip().replace("\\", "/")
+    if not workspace_id:
+        if not relative or relative == ".":
+            # 空路径保持为空：`allow_root=False` 的工具（写/删/move）会据此拒绝，
+            # 这是防误删整棵 work/ 的老护栏，不能因为补全而失效。
+            return relative
+        if relative.startswith("/") or (len(relative) > 1 and relative[1] == ":"):
+            # 绝对路径交给 `workspace_path` 报「必须相对」的准确错误，不在这层改写
+            return relative
+        if relative.split("/")[0] in ALLOWED_BASE_DIRS:
+            return relative
+        return f"{WORKSPACE.work}/{relative}"
     if not relative or relative == ".":
         return f"workspace/{workspace_id}"
     if relative.split("/")[0] in ALLOWED_BASE_DIRS:
@@ -326,6 +429,38 @@ async def _sensitive_subtree_violation(
     return ""
 
 
+MAX_EDITS_PER_CALL = 50
+
+
+def _edit_batch(arguments: dict) -> list[dict] | None:
+    """解析 `edits` 批量参数；返回 `None` 表示走单条路径。
+
+    互斥是硬要求：两种写法同时出现时，谁覆盖谁都是猜的，而这里"猜"的后果
+    是改错位置。宁可直接拒绝并要求模型二选一。
+    """
+    raw = arguments.get("edits")
+    if raw is None:
+        return None
+    if arguments.get("old_string") is not None or arguments.get("new_string") is not None:
+        raise ValueError("edits 与 old_string/new_string 不能同时传：二选一")
+    if not isinstance(raw, list):
+        raise ValueError("edits 必须是数组")
+    if not raw:
+        raise ValueError("edits 不能为空数组；单处修改请直接用 old_string/new_string")
+    if len(raw) > MAX_EDITS_PER_CALL:
+        raise ValueError(
+            f"单次最多 {MAX_EDITS_PER_CALL} 个改动块（收到 {len(raw)} 个）。"
+            "请拆成多次调用，每次的失败面更小"
+        )
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"edits[{index}] 必须是 {{old_string, new_string}} 对象")
+        missing = [k for k in ("old_string", "new_string") if k not in item]
+        if missing:
+            raise ValueError(f"edits[{index}] 缺少字段：{', '.join(missing)}")
+    return raw
+
+
 def _audit_digest(args: dict, limit: int = 300) -> str:
     """审计摘要：跳过文件内容等大字段，只保留结构与关键参数（避免日志被正文撑爆）。"""
     if not isinstance(args, dict):
@@ -468,13 +603,67 @@ class SandboxToolSet:
             _tool("sandbox_list_files", _guide("列出当前会话 Sandbox 工作区中的文件和目录。"),
                   {"path": {"type": "string", "description": "Workspace-relative directory"},
                    "depth": {"type": "integer", "description": "Directory depth; default 1"}}, []),
-            _tool("sandbox_read_file", _guide("读取当前会话 Sandbox 工作区中的文本文件。"),
-                  {"path": {"type": "string", "description": "Workspace-relative text file"},
+            _tool("sandbox_read_file", _guide(
+                      "读取当前会话 Sandbox 工作区中的文本文件。"
+                      "用户本次消息里附带的本地文件也可以读：它们以绝对路径出现在"
+                      "「本次附件（只读引用）」清单里，**只能读、不能改**，也不在任何"
+                      "工作区目录内（不要对它们用 write/delete/move）。"),
+                  {"path": {"type": "string", "description": "Workspace-relative text file；或本次附件清单里的绝对路径（只读）"},
                    "offset": {"type": "integer", "description": "起始行号（1-based，默认 1）"},
                    "limit": {"type": "integer", "description": "读取行数（默认 200 行）"}}, ["path"]),
-            _tool("sandbox_write_file", _guide("在当前会话 Sandbox 中创建或覆盖文本文件。"),
+            _tool("sandbox_grep", _guide(
+                      "在工作区文件里按**内容**定位，返回命中的文件路径、行号和那一行文本。"
+                      "要回答「这个符号/配置定义在哪」「哪几处引用了它」时用它。"
+                      "**不要用 run_shell 跑 grep**：那要额外付一次 shell 启动与隔离初始化，"
+                      "而这条调用是毫秒级，结果还可复用。"
+                      "默认跳过 node_modules/.git/dist 等目录，跳过二进制与大文件，"
+                      "单次最多返回 200 条。拿到行号后用 sandbox_read_file 取上下文，"
+                      "再用 sandbox_edit_file 改。"
+                      "pattern 按正则（Python 语法）解析；要搜含 `.` `*` `(` 的字面串时传 literal=true。"),
+                  {"path": {"type": "string",
+                            "description": "搜索起点：目录（如 src）或单个文件"},
+                   "pattern": {"type": "string",
+                               "description": "正则表达式；literal=true 时按纯字符串匹配"},
+                   "glob": {"type": "string",
+                            "description": "文件名过滤，如 *.js、*.css（默认不限）"},
+                   "ignore_case": {"type": "boolean", "description": "忽略大小写（默认 false）"},
+                   "literal": {"type": "boolean",
+                               "description": "true = 不做正则解析，按字面量匹配"},
+                   "max_matches": {"type": "integer",
+                                   "description": "最多返回多少条命中，默认 200（上限 200）"}},
+                  ["path", "pattern"]),
+            _tool("sandbox_write_file", _guide(
+                      "在当前会话 Sandbox 中创建或覆盖文本文件。"
+                      "**改已有文件的某几行请用 sandbox_edit_file**：整篇覆盖要重新输出"
+                      "整个文件，大文件上既慢又挤占上下文。"),
                   {"path": {"type": "string", "description": "Workspace-relative file"},
                    "content": {"type": "string", "description": "Text content"}}, ["path", "content"]),
+            _tool("sandbox_edit_file", _guide(
+                      "局部编辑。两种用法**二选一**："
+                      "① 单处修改：传 old_string + new_string；"
+                      "② 同一文件多处修改：传 edits 数组（顺序应用，全部成功才落盘，"
+                      "任一处定位失败则整次不改，并返回 editIndex 指明第几个）。"
+                      "old_string 默认必须能**唯一**定位：匹配到多处返回 MULTIPLE_MATCHES"
+                      "（需带上前后各一行再试），一处都没有返回 OLD_STRING_NOT_FOUND"
+                      "（需先 sandbox_read_file 读回原文）。创建文件或整篇重写用 "
+                      "sandbox_write_file。"
+                      "**不要用 run_shell 里的 sed / python -c 做局部修改**："
+                      "每条命令都要额外付一次 shell 启动与隔离初始化。"),
+                  {"path": {"type": "string", "description": "Workspace-relative text file"},
+                   "old_string": {"type": "string",
+                                  "description": "要被替换的原文片段，按 sandbox_read_file 读到的原样提交"},
+                   "new_string": {"type": "string", "description": "替换后的片段"},
+                   "replace_all": {"type": "boolean",
+                                   "description": "true = 替换全部匹配（默认 false，要求唯一匹配）"},
+                   "edits": {"type": "array",
+                             "description": "多处修改时用它（与 old_string/new_string 互斥）",
+                             "items": {"type": "object",
+                                       "properties": {
+                                           "old_string": {"type": "string"},
+                                           "new_string": {"type": "string"},
+                                           "replace_all": {"type": "boolean"}},
+                                       "required": ["old_string", "new_string"]}}},
+                  ["path"]),
             _tool("sandbox_make_directory", _guide("创建目录，包括缺失的父目录。"),
                   {"path": {"type": "string", "description": "Workspace-relative path"}}, ["path"]),
             _tool("sandbox_move_path", _guide("移动或重命名当前会话 Sandbox 中的文件或目录。"),
@@ -482,8 +671,40 @@ class SandboxToolSet:
                    "to": {"type": "string", "description": "Destination path"}}, ["from", "to"]),
             _tool("sandbox_delete_path", _guide("删除当前会话 Sandbox 中的文件或目录。"),
                   {"path": {"type": "string", "description": "Workspace-relative path"}}, ["path"]),
+            _tool("run_shell", _guide(
+                      "统一执行入口：默认前台执行并返回输出；`runInBackground=true` 时立即返回"
+                      " jobId / jobType / nextStep，不阻塞当前轮次——**按 nextStep 决定后续动作**，"
+                      "不要自己猜用 wait 还是探测。"
+                      + _shell_batch_hint()
+                      + "`cwd` 可指定工作区内的子目录（省略 = 工作区根），不允许 `..` 上溯。"
+                      "常驻服务（HTTP / dev server）不会自己退出：不要用 shell_job(wait) 等它，"
+                      "要用日志或端口/HTTP 探测确认就绪。"
+                      "结束本会话自己启动的进程用 shell_job(stop) / sandbox_kill_process；"
+                      "不要按进程名批量结束桌面浏览器（如 chrome / msedge），"
+                      "那会连带杀掉用户自己正在用的实例。"
+                      "注意：命令不受工作区路径白名单限制，可在沙箱内访问任意路径；"
+                      "只有落在当前工作区内的改动才会同步回用户本地目录。"),
+                  {"command": {"type": "string", "description": "Program to execute"},
+                   "args": {"type": "array", "items": {"type": "string"}},
+                   "envs": {"type": "object", "additionalProperties": {"type": "string"}},
+                   "cwd": {"type": "string",
+                           "description": "工作区内的相对目录；省略为工作区根"},
+                   "runInBackground": {"type": "boolean",
+                                       "description": "true = 后台执行并返回 jobId"},
+                   "timeoutMs": {"type": "integer",
+                                 "description": f"前台命令本身的超时（不含 Windows 隔离层启动开销）"
+                                                f"，默认 {DEFAULT_COMMAND_TIMEOUT_MS}，"
+                                                f"下限 {MIN_COMMAND_TIMEOUT_MS}，"
+                                                f"上限 {MAX_COMMAND_TIMEOUT_MS}。"
+                                                "Windows/ASRT 每次执行前要先初始化隔离层"
+                                                "（约 1–2 分钟），启动宽限由运行时单独叠加"}},
+                  ["command"]),
             _tool("sandbox_run_command", _guide(
                       "在当前工作区目录中前台执行程序，并返回输出（没有工作区的对话则在 work/ 执行）。"
+                      "**推荐改用 run_shell**（同一实现，额外支持 cwd 与后台执行）。"
+                      "不要按进程名批量结束桌面浏览器（如 chrome / msedge），"
+                      "那会连带杀掉用户自己正在用的实例；结束本会话进程用 shell_job(stop) / "
+                      "sandbox_kill_process。"
                       "注意：命令不受工作区路径白名单限制，可在沙箱内访问任意路径；"
                       "只有落在当前工作区内的改动才会同步回用户本地目录。"),
                   {"command": {"type": "string", "description": "Program to execute"},
@@ -491,12 +712,37 @@ class SandboxToolSet:
                    "envs": {"type": "object", "additionalProperties": {"type": "string"}},
                    "timeoutMs": {"type": "integer"}}, ["command"]),
             _tool("sandbox_start_process", _guide(
-                      "在当前工作区目录中启动长期进程（没有工作区的对话则在 work/ 启动）。"),
+                      "在当前工作区目录中启动长期进程（没有工作区的对话则在 work/ 启动）。"
+                      "**推荐改用 run_shell(runInBackground=true)**（同一实现，返回同样的 jobId）。"
+                      "返回 pid / jobId / logPath / nextStep：按 nextStep 决定是等结束还是做"
+                      "就绪探测（常驻服务不会被 wait 等完）；不要用 sleep + 重复执行命令来判断就绪。"),
                   {"command": {"type": "string", "description": "Long-running program"},
                    "args": {"type": "array", "items": {"type": "string"}}}, ["command"]),
             _tool("sandbox_list_processes", _guide("列出当前会话 Sandbox 中正在运行的进程。"), {}, []),
             _tool("sandbox_kill_process", _guide("结束当前会话 Sandbox 中指定 PID 的进程。"),
                   {"pid": {"type": "integer", "description": "Sandbox process ID"}}, ["pid"]),
+            _tool("shell_job", _guide(
+                      "管理本会话的后台任务（`run_shell(runInBackground=true)` / "
+                      "`sandbox_start_process` 启动的那些）。"
+                      "action=status 查状态与退出码（附日志尾部）；wait 由服务端等待最多 waitMs"
+                      "毫秒后返回（不占模型轮次，任务提前结束会立即返回）；logs 读日志"
+                      "（默认尾部 8KB，可用 offset 读增量）；list 列出最近任务；stop 终止任务。"
+                      "**wait 只适用于会自己结束的任务**（构建 / 测试 / 一次性脚本）。"
+                      "常驻服务（HTTP / dev server）不会退出，wait 只会等到超时——"
+                      "它该用 logs 看报错、用端口或 HTTP 探测确认就绪。"
+                      "不要用 sleep 固定等待后重复执行原命令。"),
+                  {"action": {"type": "string",
+                              "enum": ["status", "wait", "logs", "list", "stop"],
+                              "description": "status / wait / logs / list / stop"},
+                   "jobId": {"type": "string",
+                             "description": "start_process 返回的 jobId（list 之外必填）"},
+                   "waitMs": {"type": "integer",
+                              "description": f"wait 的最长等待毫秒，上限 {MAX_JOB_WAIT_MS}"},
+                   "offset": {"type": "integer",
+                              "description": "logs 的字节游标；省略则读尾部"},
+                   "maxBytes": {"type": "integer",
+                                "description": f"logs 单次读取上限，默认且最大 {job_logs.MAX_READ_BYTES}"}},
+                  ["action"]),
             _tool("git", _guide(
                       "在当前会话 Sandbox 的工作区根目录执行 git 命令。支持：只读（status/log/diff/"
                       "show/blame 等）、clone 公网仓库、本地写（add 显式路径 / commit -m 消息）。"
@@ -600,8 +846,31 @@ class SandboxToolSet:
             )
         try:
             if name in _FILE_TOOLS:
+                # 绝对路径先交给附件授权层判定：授权内的走只读读取，授权外的一律拒绝。
+                # 必须在路径补全之前做——补全会把 `/home/x/a.pdf` 改写成
+                # `workspace/{id}//home/x/a.pdf`，把"没授权"伪装成"路径写错了"。
+                absolute = next(
+                    (
+                        str(arguments.get(key) or "")
+                        for key in _PATH_FIELDS.get(name, ())
+                        if looks_absolute(str(arguments.get(key) or ""))
+                    ),
+                    "",
+                )
+                if absolute:
+                    return await self._attachment_call(
+                        name,
+                        arguments,
+                        absolute,
+                        user_id=user_id,
+                        session_id=session_id,
+                        request_id=request_id,
+                    )
+                # 路径补全对「有没有工作区」都要做。只补有工作区的情况，会留下一个
+                # 无工作区会话里**根本写不进文件**的洞：模型写 `app.py` 直接被顶级
+                # 目录白名单拒掉，而同轮 shell 的 `cat app.py` 却成功（cwd=work/）。
+                arguments = self._complete_arguments(name, arguments, workspace_id)
                 if workspace_id:
-                    arguments = self._complete_arguments(name, arguments, workspace_id)
                     # D1 授权校验：一个 session 只能访问自己的工作区
                     violation = _scope_violation(name, arguments, workspace_id)
                     if violation:
@@ -751,6 +1020,109 @@ class SandboxToolSet:
             args["path"] = _complete_workspace_path(args.get("path", ""), workspace_id)
         return args
 
+    # ---- 附件（只读引用） ----
+
+    @staticmethod
+    def _tool_error(message: str, suggestion: str = "") -> str:
+        payload: dict = {"error": message, "kind": COMMAND_ERROR, "retryable": True}
+        if suggestion:
+            payload["suggestion"] = suggestion
+        return json.dumps(payload, ensure_ascii=False)
+
+    async def _attachment_call(
+        self,
+        name: str,
+        arguments: dict,
+        path: str,
+        *,
+        user_id: str,
+        session_id: str,
+        request_id: str,
+    ) -> str:
+        """绝对路径只认「本次 run 显式授权的附件」，而且只允许读。
+
+        这一层就是"产品边界"本身：操作系统允许后端读整块磁盘，但只有用户这次
+        亲手选过的文件才在授权表里。模型猜一个 `~/.ssh/id_rsa` 会拿到"不在授权内"，
+        而不是文件内容。
+        """
+        found = attachment_registry.lookup(user_id, session_id, request_id, path)
+        if found.attachment is None:
+            return self._tool_error(
+                found.reason or f"没有可用的附件授权：{path}",
+                "只支持读用户本次选择的文件（授权按 user + session + run 绑定）；"
+                "工作区内的文件请用 workspace/ 或 work/ 开头的相对路径。",
+            )
+        attachment = found.attachment
+        if name != "sandbox_read_file":
+            return self._tool_error(
+                f"附件是只读引用，不能用 {name} 修改：{attachment.real_path}",
+                "需要改动时：先 sandbox_read_file 读出内容，再写到 workspace/ 下；"
+                "不要修改用户的原文件。",
+            )
+        return json.dumps(
+            await self._read_attachment(attachment, arguments), ensure_ascii=False
+        )
+
+    async def _read_attachment(self, attachment: Attachment, args: dict) -> dict:
+        """读授权文件：只读、逐行流式（不把 100MB 整包读进内存）。"""
+        start_line = args.get("offset") or 1
+        limit = args.get("limit") or DEFAULT_READ_LINES
+        if not isinstance(start_line, int) or isinstance(start_line, bool) or start_line < 1:
+            raise ValueError("file offset (start line) must be >= 1")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError("file limit (line count) must be positive")
+
+        selected: list[str] = []
+        index = 0
+        reached_eof = True
+        with open(
+            attachment.real_path, encoding="utf-8", errors="replace", newline=""
+        ) as handle:
+            for line in handle:
+                index += 1
+                if index >= start_line and len(selected) < limit:
+                    selected.append(line.rstrip("\r\n"))
+                elif len(selected) >= limit:
+                    # 读满就不往下扫了：为了报一个总行数把整份文件读完不值得
+                    reached_eof = False
+                    break
+        total_lines = index if reached_eof else None
+
+        if any("\x00" in line for line in selected):
+            raise ValueError(
+                f"附件 {attachment.name} 看起来是二进制文件（含 NUL 字节），"
+                "文件工具只能读文本；需要处理二进制请让 Agent 用 shell（P1）"
+            )
+
+        end_line = start_line + len(selected) - 1 if selected else start_line
+        numbered = "\n".join(
+            f"{start_line + i:>5}│ {line}" for i, line in enumerate(selected)
+        )
+        result: dict = {
+            # 回显真实路径与元数据：模型必须知道自己实际读的是哪个文件
+            "path": attachment.real_path,
+            "name": attachment.name,
+            "size": attachment.size,
+            "source": "attachment",
+            "readOnly": True,
+            "content": numbered,
+            "startLine": start_line,
+            "endLine": end_line,
+            "totalLines": total_lines,
+            "omittedBefore": start_line - 1,
+            "truncated": total_lines is None or total_lines > end_line,
+        }
+        if total_lines is not None and start_line > total_lines:
+            result["nextSuggestion"] = (
+                f"起始行 {start_line} 已超过文件总行数 {total_lines}"
+            )
+        elif result["truncated"]:
+            result["nextSuggestion"] = (
+                f"后面还有内容，继续读请传 offset={end_line + 1}"
+                "（附件只读；要整体处理请让 shell 复制到工作区）"
+            )
+        return result
+
     # ---- 文件操作 ----
 
     async def _op_sandbox_list_files(
@@ -765,6 +1137,56 @@ class SandboxToolSet:
                 "entries": [{"name": e.name, "path": relative_path(e.path),
                              "type": "directory" if e.type == FileType.DIR else "file",
                              "size": e.size or 0} for e in entries]}
+
+    async def _op_sandbox_grep(
+        self, sandbox: LocalSandbox, args: dict, workspace_id: str = ""
+    ) -> dict:
+        target = workspace_path(
+            args["path"], allow_root=True, current_workspace_id=workspace_id
+        )
+        try:
+            outcome = await sandbox.files.search(
+                target,
+                args["pattern"],
+                glob_pattern=args.get("glob") or None,
+                ignore_case=bool(args.get("ignore_case")),
+                literal=bool(args.get("literal")),
+                max_matches=int(args.get("max_matches") or 200),
+            )
+        except ValueError as exc:
+            # 正则写错、路径不存在都是**参数问题**：把原话带回去让模型改，
+            # 不要伪装成系统故障（那会触发熔断计数，而它其实只是写错了参数）。
+            return {
+                "path": relative_path(target),
+                "error": str(exc),
+                "kind": "invalid_search",
+                "retryable": True,
+            }
+
+        result: dict = {
+            "path": relative_path(target),
+            "count": len(outcome.hits),
+            # 返回**工作区相对路径**：模型可以把这里的 path 直接喂给
+            # sandbox_read_file / sandbox_edit_file，不必再做一次路径换算。
+            "hits": [
+                {"path": relative_path(hit.path), "line": hit.line, "text": hit.text}
+                for hit in outcome.hits
+            ],
+            "filesScanned": outcome.files_scanned,
+        }
+        if outcome.truncated:
+            result["truncated"] = True
+            hint = "命中过多已截断：收窄 pattern，或用 glob 限定文件类型"
+            if outcome.files_scanned >= 2000:
+                hint = "扫描文件数已达上限：把 path 收窄到子目录，不要从工作区根搜"
+            result["hint"] = hint
+        if outcome.files_skipped:
+            result["filesSkipped"] = outcome.files_skipped
+        if not outcome.hits:
+            result["message"] = (
+                "没有匹配。核对大小写与正则语义；搜含 . * ( 的字面串时传 literal=true"
+            )
+        return result
 
     async def _op_sandbox_read_file(
         self, sandbox: LocalSandbox, args: dict, workspace_id: str = ""
@@ -885,6 +1307,50 @@ class SandboxToolSet:
         await sandbox.files.write(file_path, args["content"])
         return {"path": relative_path(file_path), "message": "file saved"}
 
+    async def _op_sandbox_edit_file(
+        self, sandbox: LocalSandbox, args: dict, workspace_id: str = ""
+    ) -> dict:
+        file_path = workspace_path(
+            args["path"], allow_root=False, current_workspace_id=workspace_id
+        )
+        try:
+            batch = _edit_batch(args)
+            if batch is None:
+                outcome = await sandbox.files.edit(
+                    file_path,
+                    args["old_string"],
+                    args["new_string"],
+                    replace_all=bool(args.get("replace_all")),
+                )
+            else:
+                outcome = await sandbox.files.edit_many(file_path, batch)
+        except EditMatchError as exc:
+            # 结构化失败，不是系统故障：模型把 old_string 写宽一点就能重试。
+            # 这里刻意不用 TOOL_FAILURE——那条路会累加熔断计数，参数没写准
+            # 不该被算成「工具坏了」。
+            payload = {
+                "path": relative_path(file_path),
+                "error": str(exc),
+                "kind": "edit_match_failed",
+                "errorCode": exc.code,
+                "matchCount": exc.match_count,
+                "retryable": True,
+            }
+            if exc.index is not None:
+                # 批量时指出第几个改动块：只修那一块，不要把整组重发一遍。
+                payload["editIndex"] = exc.index
+            return payload
+        result: dict = {
+            "path": relative_path(file_path),
+            "message": "file edited",
+            "replacements": outcome.replacements,
+            "diff": outcome.diff,
+        }
+        if outcome.matched_by != "exact":
+            # 换行归一化命中时如实说明：模型据此才知道「没写错，是 CRLF 差异」。
+            result["matchedBy"] = outcome.matched_by
+        return result
+
     async def _op_sandbox_make_directory(
         self, sandbox: LocalSandbox, args: dict, workspace_id: str = ""
     ) -> dict:
@@ -929,30 +1395,57 @@ class SandboxToolSet:
         command = (args.get("command") or "").strip()
         if not command:
             raise ValueError("command is required")
-        # git 统一走 git 工具（单一卡点：命令白名单/SSRF/输出脱敏/未来凭据都在那边）。
-        # run_command 里显式拦截 git，避免模型绕开白名单直接 `git push` 等。
-        # 诚实边界：这只是"引导 + 纵深防御"，`bash -c "git ..."` 仍能绕过；
-        # 真正的边界是 M3 的 runner 沙箱（Agent 沙箱内不注入凭据）。
-        program = command.split()[0] if command.split() else ""
-        if program and program.rstrip("/").rsplit("/", 1)[-1] in ("git", "git.exe"):
-            return {
-                "error": "git 请使用 git 工具（受命令白名单 / SSRF / 输出脱敏约束），不要用 run_command 直接执行。",
-                "kind": COMMAND_ERROR,
-                "retryable": True,
-                "suggestion": "改用 git 工具，subcommand 可取 status / log / diff / clone 等只读子命令。",
-            }
+        blocked = _reject_git_program(command) or reject_global_process_kill(
+            _join_argv(command, args.get("args"))
+        )
+        if blocked:
+            return blocked
         timeout = args.get("timeoutMs") or DEFAULT_COMMAND_TIMEOUT_MS
         if timeout < 1:
             raise ValueError("command timeout must be positive")
-        # 非零退出是命令的**业务结果**（git 非仓库=128、cat 找不到文件等），不是系统故障：
-        # `commands.run` 直接返回带 exit_code 的结果对象，不抛异常。下面的判定只在
-        # `exitCode != 0` 时把 kind 标成 command_error（retryable=True），不能当成
-        # tool_failure —— 那会 retryable=False 并触发熔断，一次拼错路径就打断整轮。
-        result = await sandbox.commands.run(
-            _join_argv(command, args.get("args")),
+        requested_timeout = timeout
+        if timeout < MIN_COMMAND_TIMEOUT_MS:
+            # 见 MIN_COMMAND_TIMEOUT_MS：沙箱初始化是环境成本，不是命令成本。
+            timeout = MIN_COMMAND_TIMEOUT_MS
+        # 上限也必须在这里生效：`run_shell` 是"超集"关系，只在新名字上封顶等于
+        # 换个工具名就能把一轮调用卡住半小时——正是本文件开头警告的分叉形态。
+        timeout = min(timeout, MAX_COMMAND_TIMEOUT_MS)
+        resp = await self._run_foreground(
+            sandbox,
+            command=command,
+            argv=args.get("args"),
             envs=args.get("envs"),
             cwd=_command_cwd(workspace_id),
-            timeout=timeout / 1000,
+            timeout_ms=timeout,
+        )
+        if timeout != requested_timeout:
+            resp["timeoutClampedToMs"] = timeout
+        # 旧入口也加同一条提示：模型仍会走它（工具还在列表里），不能让这条路径沉默。
+        self._append_sleep_hint(sandbox, _join_argv(command, args.get("args")), resp)
+        return resp
+
+    async def _run_foreground(
+        self,
+        sandbox: LocalSandbox,
+        *,
+        command: str,
+        argv: list[str] | None,
+        envs: dict[str, str] | None,
+        cwd: str,
+        timeout_ms: int,
+    ) -> dict:
+        """前台执行。`sandbox_run_command` 与 `run_shell` 共用同一份实现。
+
+        非零退出是命令的**业务结果**（git 非仓库=128、cat 找不到文件等），不是系统故障：
+        `commands.run` 直接返回带 exit_code 的结果对象，不抛异常。下面的判定只在
+        `exitCode != 0` 时把 kind 标成 command_error（retryable=True），不能当成
+        tool_failure —— 那会 retryable=False 并触发熔断，一次拼错路径就打断整轮。
+        """
+        result = await sandbox.commands.run(
+            _join_argv(command, argv),
+            envs=envs,
+            cwd=cwd,
+            timeout=timeout_ms / 1000,
         )
         stdout, stdout_truncated = _shorten(result.stdout or "")
         stderr, stderr_truncated = _shorten(result.stderr or "")
@@ -970,27 +1463,182 @@ class SandboxToolSet:
                 resp["suggestion"] = suggestion
         return resp
 
+    async def _start_background(
+        self,
+        sandbox: LocalSandbox,
+        *,
+        command: str,
+        argv: list[str] | None,
+        envs: dict[str, str] | None,
+        cwd: str,
+    ) -> dict:
+        """后台启动。`sandbox_start_process` 与 `run_shell` 共用。"""
+        handle = await sandbox.commands.run(
+            _join_argv(command, argv),
+            envs=envs,
+            cwd=cwd,
+            background=True,
+        )
+        pid = handle.pid if hasattr(handle, "pid") else 0
+        # 后台进程的输出落到沙箱内的日志文件。服务没起来时模型得先能看见它的
+        # 报错——否则只能靠猜，而"进程起了又没了"极容易被误判成权限/配置问题。
+        job = job_registry.find_running(sandbox.process_owner, pid)
+        payload = {
+            "pid": pid,
+            # Job 记录写失败时为空：启动本身已经成功，不该因此报错；
+            # 模型仍可用 pid 走 list_processes / kill_process 老路径。
+            "jobId": job.job_id if job else "",
+            "logPath": getattr(handle, "log_path", "") or "",
+        }
+        if job is not None:
+            # 模型刚拿到 jobId，这一刻正是决定后续动作的节点：把这个任务**属于哪种**
+            # 以及**下一步该调什么**直接写进结果。常驻服务不能 wait——wait 等的是
+            # 进程退出，而 dev server 根本不会退出（真实 Trace 里就是卡在这里）。
+            kind = job_guidance.classify(job.cmd)
+            payload["jobType"] = kind
+            payload["nextStep"] = job_guidance.next_step(
+                kind, job_id=job.job_id, max_wait_ms=MAX_JOB_WAIT_MS
+            )
+        return payload
+
+    @staticmethod
+    def _running_jobs(sandbox: LocalSandbox) -> list[job_registry.Job]:
+        return [
+            job for job in job_registry.list_jobs(sandbox.process_owner) if not job.finished
+        ]
+
+    def _append_sleep_hint(
+        self, sandbox: LocalSandbox, command: str, resp: dict
+    ) -> None:
+        """命令里有固定 `sleep` 且会话里还有运行中的 Job → 追加 `nextStep`。
+
+        只在「确实有后台任务在跑」时才提示：没有任务时的 sleep 可能是等外部服务，
+        那条建议对它没有价值，只会变成噪声。这里**不动**命令与结果，只加一个字段
+        ——模型的执行预期必须保持完整（它得能对上自己刚才发的那条命令）。
+        """
+        if not job_guidance.looks_like_sleep_wait(command):
+            return
+        running = self._running_jobs(sandbox)
+        if not running:
+            return
+        resp["nextStep"] = job_guidance.sleep_wait_hint(
+            [(job.job_id, job.cmd) for job in running[:3]]
+        )
+
+    async def _op_run_shell(
+        self, sandbox: LocalSandbox, args: dict, workspace_id: str = ""
+    ) -> dict:
+        """统一执行入口：一个工具覆盖前台与后台。
+
+        与旧的两个工具是**超集**关系：同样的命令、同样返回结构，多出 `cwd` 与
+        `runInBackground`。旧名字保留为薄别名，等历史会话里的旧调用自然消失后再下线。
+        """
+        command = (args.get("command") or "").strip()
+        if not command:
+            return {
+                "error": "command is required",
+                "kind": COMMAND_ERROR,
+                "retryable": True,
+                "suggestion": "command 写程序名（如 npm），参数放进 args 数组。",
+            }
+        blocked = _reject_git_program(command) or reject_global_process_kill(
+            _join_argv(command, args.get("args"))
+        )
+        if blocked:
+            return blocked
+
+        cwd, cwd_error = _command_cwd_for(args.get("cwd"), workspace_id)
+        if cwd_error:
+            return {
+                "error": cwd_error,
+                "kind": COMMAND_ERROR,
+                "retryable": True,
+                "suggestion": "cwd 省略即工作区根；只填工作区内的相对路径，不要用 .. 上溯。",
+            }
+
+        raw_timeout = args.get("timeoutMs")
+        if raw_timeout is None:
+            timeout = DEFAULT_COMMAND_TIMEOUT_MS
+        else:
+            # 不用 `or` 兜底：`0` 会被当成"没传"，于是悄悄变成 60s 默认值——
+            # 用户明确写的非法值必须被拒绝，而不是被静默替换。
+            try:
+                timeout = int(raw_timeout)
+            except (TypeError, ValueError):
+                timeout = 0
+        if timeout < 1:
+            return {
+                "error": "timeoutMs must be positive",
+                "kind": COMMAND_ERROR,
+                "retryable": True,
+                "suggestion": f"省略则默认 {DEFAULT_COMMAND_TIMEOUT_MS}ms，上限 {MAX_COMMAND_TIMEOUT_MS}ms。",
+            }
+
+        requested_timeout = timeout
+        if timeout < MIN_COMMAND_TIMEOUT_MS:
+            # 模型传 20-30s 是把它当命令超时，而这里 68s 花在隔离层初始化上。
+            # 钳到下限，并在响应里回报实际值，避免"每条都 124 且看不出原因"。
+            timeout = MIN_COMMAND_TIMEOUT_MS
+        background = bool(args.get("runInBackground") or args.get("run_in_background"))
+        if background:
+            return await self._start_background(
+                sandbox,
+                command=command,
+                argv=args.get("args"),
+                envs=args.get("envs"),
+                cwd=cwd,
+            )
+
+        capped = min(timeout, MAX_COMMAND_TIMEOUT_MS)
+        resp = await self._run_foreground(
+            sandbox,
+            command=command,
+            argv=args.get("args"),
+            envs=args.get("envs"),
+            cwd=cwd,
+            timeout_ms=capped,
+        )
+        if capped != requested_timeout:
+            # 明说实际用了多少，而不是静默按上限等 30 分钟：模型据此才知道
+            # "这不是超时坏了"，也才知道自己传的小值被抬到了下限。
+            # 只在**实际发生钳制**时出现：正常范围带上这个字段，模型会以为
+            # 自己的参数永远被改写过，下轮开始乱猜。
+            resp["timeoutClampedToMs"] = capped
+        self._append_sleep_hint(sandbox, _join_argv(command, args.get("args")), resp)
+        return resp
+
     async def _op_sandbox_start_process(
         self, sandbox: LocalSandbox, args: dict, workspace_id: str = ""
     ) -> dict:
         command = (args.get("command") or "").strip()
         if not command:
             raise ValueError("command is required")
-        handle = await sandbox.commands.run(
-            _join_argv(command, args.get("args")),
+        blocked = reject_global_process_kill(_join_argv(command, args.get("args")))
+        if blocked:
+            return blocked
+        return await self._start_background(
+            sandbox,
+            command=command,
+            argv=args.get("args"),
+            envs=args.get("envs"),
             cwd=_command_cwd(workspace_id),
-            background=True,
         )
-        pid = handle.pid if hasattr(handle, "pid") else 0
-        # 后台进程的输出落到沙箱内的日志文件。服务没起来时模型得先能看见它的
-        # 报错——否则只能靠猜，而"进程起了又没了"极容易被误判成权限/配置问题。
-        return {"pid": pid, "logPath": getattr(handle, "log_path", "") or ""}
 
     async def _op_sandbox_list_processes(self, sandbox: LocalSandbox, args: dict) -> dict:
         processes = await sandbox.commands.list()
-        return {"processes": [{"pid": p.pid, "command": p.cmd, "args": p.args or [],
-                               "cwd": relative_path(p.cwd) if p.cwd and p.cwd.startswith(WORKSPACE.root) else (p.cwd or ""),
-                               "tag": p.tag or ""} for p in processes]}
+        owner = sandbox.process_owner
+        items = []
+        for p in processes:
+            job = job_registry.find_running(owner, p.pid)
+            items.append({
+                "pid": p.pid,
+                "jobId": job.job_id if job else "",
+                "command": p.cmd,
+                "args": p.args or [],
+                "cwd": relative_path(p.cwd) if p.cwd and p.cwd.startswith(WORKSPACE.root) else (p.cwd or ""),
+                "tag": p.tag or "",
+            })
+        return {"processes": items}
 
     async def _op_sandbox_kill_process(self, sandbox: LocalSandbox, args: dict) -> dict:
         pid = args.get("pid") or 0
@@ -998,6 +1646,197 @@ class SandboxToolSet:
             raise ValueError("process ID is required")
         await sandbox.commands.kill(pid)
         return {"pid": pid, "message": "process killed"}
+
+    # ---- 后台任务（Shell Job）----
+
+    @staticmethod
+    def _job_view(job: job_registry.Job) -> dict:
+        """Job 的对外形状。只用 snake→camel 的展示字段，不暴露内部队列/锁。
+
+        `exitCode` 与 `note` 必须一起给：只看 `exitCode=null` 无法区分"还在跑"
+        与"进程没了但拿不到退出码"，而这两者的下一步动作完全不同。
+        """
+        return {
+            "jobId": job.job_id,
+            "status": str(job.status),
+            "exitCode": job.exit_code,
+            "command": job.cmd,
+            "cwd": job.cwd,
+            "pid": job.pid,
+            "startedAt": round(job.started_at, 3),
+            "finishedAt": None if job.finished_at is None else round(job.finished_at, 3),
+            "durationMs": job.duration_ms,
+            "logPath": job.log_path,
+            "note": job.note,
+        }
+
+    async def _op_shell_job(self, sandbox: LocalSandbox, args: dict) -> dict:
+        action = str(args.get("action") or "").strip().lower()
+        if action not in {"status", "wait", "logs", "list", "stop"}:
+            # 不抛异常：`tool_error_result` 会把 ValueError 归成 `tool_failure`
+            # （系统故障、参与熔断），而"参数写错"是模型自己就能改的事。
+            return {
+                "error": f"unsupported action: {action or '<empty>'}",
+                "kind": COMMAND_ERROR,
+                "retryable": True,
+                "suggestion": "action 只能是 status / wait / logs / list / stop。",
+            }
+        owner = sandbox.process_owner
+        if action == "list":
+            items = job_registry.list_jobs(owner)
+            return {
+                "jobs": [self._job_view(job) for job in items[:20]],
+                "count": len(items),
+                **({"hint": "仅返回最近 20 条"} if len(items) > 20 else {}),
+            }
+
+        job_id = str(args.get("jobId") or args.get("job_id") or "").strip()
+        if not job_id:
+            return {
+                "error": "jobId is required for status / wait / logs / stop",
+                "kind": COMMAND_ERROR,
+                "retryable": True,
+                "suggestion": "用 shell_job(action='list') 查看本会话的 jobId。",
+            }
+        job = job_registry.get(owner, job_id)
+        if job is None:
+            # 与"任务失败"区分开：查不到是参数/时序问题，模型应该换一条路（list）
+            # 而不是重试同一条命令。
+            return {
+                "error": f"unknown job: {job_id}",
+                "kind": COMMAND_ERROR,
+                "retryable": True,
+                "suggestion": (
+                    "用 shell_job(action='list') 查看本会话的任务。"
+                    "Job 记录只保留最近 50 条 / 24 小时；更早的任务请查日志文件。"
+                ),
+            }
+
+        if action == "status":
+            view = self._job_view(job)
+            # 状态里直接带日志尾部：模型拿到"失败了"通常下一步就是看日志，
+            # 让这一步省掉一次工具往返（一次往返 = 一轮 20 万 token 的请求）。
+            view.update(self._log_view(sandbox, job, with_tail=True))
+            return view
+        if action == "logs":
+            return self._logs_view(sandbox, job, args)
+        if action == "wait":
+            return await self._wait_job(owner, job, args)
+        return await self._stop_job(sandbox, owner, job)
+
+    def _log_view(self, sandbox: LocalSandbox, job: job_registry.Job, *, with_tail: bool) -> dict:
+        """日志的展示信息。读不到**不报错**：任务本身的状态仍然有效。"""
+        if not job.log_path:
+            return {"logBytes": 0}
+        try:
+            real = sandbox.resolve(job.log_path)
+        except Exception as exc:  # noqa: BLE001 - 路径异常不该盖掉 Job 状态
+            return {"logBytes": 0, "logError": str(exc)}
+        try:
+            size = real.stat().st_size
+        except OSError:
+            return {"logBytes": 0}
+        view: dict = {"logBytes": size}
+        if with_tail:
+            tail = job_logs.read_tail(real)
+            view.update(
+                logTail=tail["text"],
+                logTailOffset=tail["offset"],
+                logTruncated=tail["truncated"],
+            )
+        return view
+
+    def _logs_view(self, sandbox: LocalSandbox, job: job_registry.Job, args: dict) -> dict:
+        if not job.log_path:
+            return {
+                "error": "该任务没有日志文件（可能由旧版本启动，或启动即失败）",
+                "kind": COMMAND_ERROR,
+                "retryable": False,
+                "jobId": job.job_id,
+            }
+        try:
+            real = sandbox.resolve(job.log_path)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "error": f"日志路径无法解析: {exc}",
+                "kind": COMMAND_ERROR,
+                "retryable": False,
+                "jobId": job.job_id,
+            }
+
+        try:
+            limit = int(args.get("maxBytes") or args.get("max_bytes") or 0) or None
+        except (TypeError, ValueError):
+            limit = None
+        limit = job_logs.MAX_READ_BYTES if limit is None else max(1, min(limit, job_logs.MAX_READ_BYTES))
+
+        raw_offset = args.get("offset")
+        try:
+            offset = None if raw_offset is None else max(0, int(raw_offset))
+        except (TypeError, ValueError):
+            offset = None
+
+        if offset is None:
+            payload = job_logs.read_tail(real, limit)
+            # 尾部读取天然以文件末尾为游标：把 nextOffset 补齐，模型下次就能
+            # 只拿增量。`truncated` 表示"前面还有，但本次没给"。
+            payload["nextOffset"] = payload["totalBytes"]
+            payload["hasMore"] = False
+        else:
+            payload = job_logs.read_since(real, offset, limit)
+        view = self._job_view(job)
+        view.update({"logPath": job.log_path, **payload})
+        return view
+
+    async def _wait_job(
+        self, owner: job_registry.Owner, job: job_registry.Job, args: dict
+    ) -> dict:
+        """在**服务端**等待任务结束。
+
+        为什么不是 `asyncio.Event`：`main.py` 的语义是"run 结束不回收后台进程"，
+        Job 可能由上一个 run 创建，跨 run 没有共享的事件对象。轮询 0.2s 的代价
+        远小于"再起一次模型请求"，这也是它相对 `sleep 3; cat ...` 的全部价值。
+        """
+        try:
+            wait_ms = int(args.get("waitMs") or args.get("wait_ms") or 0)
+        except (TypeError, ValueError):
+            wait_ms = 0
+        wait_ms = max(0, min(wait_ms, MAX_JOB_WAIT_MS))
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        deadline = started + wait_ms / 1000
+        while not job.finished and loop.time() < deadline:
+            await asyncio.sleep(JOB_POLL_INTERVAL_S)
+            latest = job_registry.get(owner, job.job_id)
+            if latest is None:
+                break
+            job = latest
+
+        view = self._job_view(job)
+        view["waitedMs"] = round((loop.time() - started) * 1000)
+        return view
+
+    async def _stop_job(
+        self, sandbox: LocalSandbox, owner: job_registry.Owner, job: job_registry.Job
+    ) -> dict:
+        if job.finished:
+            view = self._job_view(job)
+            view["message"] = "job already finished"
+            return view
+        try:
+            await sandbox.commands.kill(job.pid)
+        except process_registry.ProcessNotOwned as exc:
+            # 进程已退出 / pid 被复用：这不是调用失败。把台账里的终态交回去，
+            # 模型据此继续即可——重试 kill 只会得到同样的结论。
+            latest = job_registry.get(owner, job.job_id) or job
+            view = self._job_view(latest)
+            view["message"] = f"not stopped: {exc}"
+            return view
+        latest = job_registry.get(owner, job.job_id) or job
+        view = self._job_view(latest)
+        view["message"] = "job stopped"
+        return view
 
     # ---- git（只读 + clone + 本地写，M2/M3）----
 

@@ -11,8 +11,12 @@
     2. **只认事实，不读文本**：证据是「改了哪个路径 / 命令退出码是多少」，由服务端
        在本 run 的工具调用记录里自己找对应记录。任何「从回复里读『已完成』」的做法
        都会误报，而且随话术变化立刻失效。
-    3. **整批拒绝，不部分生效**：只要有一项校验不过，这次更新整体不落地。
-       部分生效会让计划与现实错位，比直接拒绝更难排查。
+    3. **证据不过只退这一项，不整批作废**：结构非法（未知 id / 非法 status /
+       重复 id）说明输入根本无法解释成一份计划，整批拒绝；但「某一项的证据核不过」
+       只让这一项回退，其余状态照常落地。
+       为什么不再「全或无」：模型习惯把「上一步 done + 下一步 in_progress」写在同一批
+       里，一条 bad evidence 连带把 in_progress 也丢掉，界面就永远停在第一步——
+       真实数据里 24% 的更新是这样被整批丢掉的，而它们里面多数含有合法的状态推进。
 
 关于「业务错误也算 completed」的既有坑：
     execution.py 里状态由 `kind` 决定，`command_error`（`FileNotFoundError` 这类
@@ -72,16 +76,27 @@ def _result_dict(result: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _exit_code(data: dict) -> int | None:
-    """命令退出码。sandbox_run_command 返回的是 camelCase `exitCode`。
+#: 命令类工具：`sandbox_run_command` 与 `run_shell` 共用 `sandbox/tools.py:_op_run_shell`，
+#: 前台结果都带 camelCase `exitCode`。两处判定（退出码证据筛选 / 是否成功的退出码检查）
+#: 必须用同一个集合，避免一处支持 `run_shell`、另一处仍遗漏。
+#: 注意 `run_shell` 的 `runInBackground` 返回 job 信息、没有 `exitCode`：那只是启动成功，
+#: 不能当作命令执行成功的证据。
+_COMMAND_TOOLS = frozenset({"sandbox_run_command", "run_shell"})
 
-    这里同时兼容 `exit_code`：不同工具/历史版本用的键不一致，而「取不到退出码」
-    会让所有命令类证据静默失效——线上第一次跑就踩到了（全部返回 None，导致
-    合法证据被拒），所以读取集中在这一个函数里，不要各处再写一遍。
+
+def _is_command_fact(fact: dict) -> bool:
+    return str(fact.get("name", "")) in _COMMAND_TOOLS
+
+
+def _exit_code(data: dict) -> int | None:
+    """命令退出码：真实结果为 camelCase `exitCode`，同时兼容历史 `exit_code`。
+
+    只接受整数：缺失、非数字、无法解析一律返回 None。调用方必须把 None 当作
+    「未知」而不是 0——退出码未知 ≠ 成功。
     """
     for key in ("exitCode", "exit_code"):
         value = data.get(key)
-        if isinstance(value, int):
+        if isinstance(value, int) and not isinstance(value, bool):
             return value
     return None
 
@@ -92,16 +107,16 @@ def _is_successful(fact: dict) -> bool:
     三个条件缺一不可（顺序对应三种真实故障）：
       1. status=completed —— 工具层没把它判成系统故障；
       2. 结果里没有 error —— 业务错误（文件不存在等）在记录里仍是 completed；
-      3. 命令类退出码为 0 / 未上报 —— 非零退出是业务失败，但它不带 error 字段。
+      3. 命令类退出码必须明确为 0 —— 非零退出是业务失败，但它不带 error 字段；
+         退出码缺失或无法解析同样不能默认成功。
     """
     if fact.get("status") != "completed":
         return False
     data = _result_dict(fact.get("result", ""))
     if data.get("error"):
         return False
-    if str(fact.get("name", "")) == _RUN_COMMAND:
-        code = _exit_code(data)
-        if code not in (None, 0):
+    if _is_command_fact(fact):
+        if _exit_code(data) != 0:
             return False
     return True
 
@@ -111,7 +126,6 @@ def _is_successful(fact: dict) -> bool:
 # 这里不维护工具名清单：它曾经是第三份手写只读清单，与 `execution._READ_ONLY_TOOLS`
 # 各自演化（那份漏了 `git_remote_branches` 与 `sandbox_list_processes`，也就是
 # 「查一下」会被当成「改过」）。现在统一问能力声明——`permissions/catalog.py`。
-_RUN_COMMAND = "sandbox_run_command"
 
 
 def _is_readonly_fact(fact: dict) -> bool:
@@ -136,6 +150,26 @@ def _summarize_calls(calls: list[dict], limit: int = 5) -> str:
     return "; ".join(parts) + suffix
 
 
+def _summarize_commands(calls: list[dict], limit: int = 5) -> str:
+    """命令类证据被拒时的诊断：逐条显示工具名、命令摘要与退出码。"""
+    parts = []
+    for call in calls[:limit]:
+        args = _result_dict(call.get("arguments", "")) or {}
+        command = args.get("command")
+        command_text = command if isinstance(command, str) else ""
+        extra = args.get("args")
+        if isinstance(extra, list):
+            command_text = " ".join([command_text, *(str(part) for part in extra)]).strip()
+        hint = command_text[:80]
+        code = _exit_code(_result_dict(call.get("result", "")))
+        code_text = "未知" if code is None else str(code)
+        name = str(call.get("name", "?"))
+        label = f"{name}({hint})" if hint else name
+        parts.append(f"{label} exitCode={code_text}")
+    suffix = " …" if len(calls) > limit else ""
+    return "；".join(parts) + suffix
+
+
 def resolve_evidence(evidence: dict, facts: list[dict]) -> tuple[dict | None, list[str]]:
     """把模型声明的证据解析成本轮真实的工具调用，返回 (解析结果, 失败原因)。
 
@@ -147,11 +181,21 @@ def resolve_evidence(evidence: dict, facts: list[dict]) -> tuple[dict | None, li
     支持的声明：
         文件类：{"path": "src/main.py"}           —— 本轮有一次成功的改动型调用涉及该路径
         命令类：{"expect_exit_code": 0}          —— 本轮有一次成功的命令退出码相符
-        两者可同时给；给了 tool_call_ids 时会进一步限定候选范围（可选）。
+        动作类：{"tool": "browser_open_url"}     —— 本轮有一次成功的该工具调用
+        可同时给；给了 tool_call_ids 时会进一步限定候选范围（可选）。
+
+    为什么需要「动作类」：
+        「调查现有代码」「打开页面看看」这类步骤既不改文件、也不跑命令，前两类
+        证据永远核不过——它们在结构上就无法被标成 done，只能一直 in_progress。
+        动作类证据只主张「这个动作确实发生并成功了」，不主张结论正确：这是这类
+        步骤唯一诚实的证据形式，比让模型长期挂着 in_progress 更接近事实。
     """
     if not isinstance(evidence, dict):
         return None, [
-            'evidence 必须是对象，例如 {"path": "src/a.py"} 或 {"expect_exit_code": 0}'
+            (
+                "evidence 必须是对象，例如 "
+                '{"path": "src/a.py"} / {"expect_exit_code": 0} / {"tool": "browser_open_url"}'
+            )
         ]
 
     ok_calls = [f for f in facts if f.get("id") and _is_successful(f)]
@@ -208,8 +252,8 @@ def resolve_evidence(evidence: dict, facts: list[dict]) -> tuple[dict | None, li
     if isinstance(expect, int):
         # 诊断信息用**全部**命令调用（含失败的）：告诉模型「本轮命令退出码：无」
         # 等于隐瞒它刚跑过一条失败命令，它只会原地重试同一条命令。
-        all_commands = [f for f in facts if str(f.get("name", "")) == _RUN_COMMAND]
-        commands = [f for f in pool if str(f.get("name", "")) == _RUN_COMMAND]
+        all_commands = [f for f in facts if _is_command_fact(f)]
+        commands = [f for f in pool if _is_command_fact(f)]
         matched_cmd = [
             f for f in commands if _exit_code(_result_dict(f.get("result", ""))) == expect
         ]
@@ -217,15 +261,35 @@ def resolve_evidence(evidence: dict, facts: list[dict]) -> tuple[dict | None, li
             resolved_ids.extend(str(f["id"]) for f in matched_cmd)
         else:
             codes = [_exit_code(_result_dict(f.get("result", ""))) for f in all_commands]
+            display_codes = ["未知" if code is None else code for code in codes]
+            details = _summarize_commands(all_commands)
+            detail_text = f"；本轮命令：{details}" if details else ""
             failures.append(
-                f"没有找到退出码为 {expect} 的成功命令（本轮命令退出码：{codes or '无'}）"
+                f"没有找到退出码为 {expect} 的成功命令（本轮命令退出码："
+                f"{display_codes or '无'}{detail_text}）"
             )
 
-    if not (isinstance(path, str) and path.strip()) and not isinstance(expect, int):
+    tool = evidence.get("tool")
+    tool_name = tool.strip() if isinstance(tool, str) else ""
+    if tool_name:
+        matched_tool = [f for f in pool if str(f.get("name", "")) == tool_name]
+        if matched_tool:
+            resolved_ids.extend(str(f["id"]) for f in matched_tool)
+        else:
+            names = sorted({str(f.get("name", "")) for f in ok_calls})
+            failures.append(
+                f"本轮没有成功执行过工具 {tool_name}（本轮成功调用：{names or '无'}）"
+            )
+
+    if (
+        not (isinstance(path, str) and path.strip())
+        and not isinstance(expect, int)
+        and not tool_name
+    ):
         return None, [
             (
-                "evidence 太空泛：请给出 path（改了哪个文件）或 expect_exit_code（命令是否成功），"
-                "否则无法核对"
+                "evidence 太空泛：请给出 path（改了哪个文件）/ expect_exit_code（命令是否成功）/"
+                "tool（成功执行过的工具名），否则无法核对"
             )
         ]
 
@@ -237,6 +301,8 @@ def resolve_evidence(evidence: dict, facts: list[dict]) -> tuple[dict | None, li
         resolved["path"] = path
     if isinstance(expect, int):
         resolved["expect_exit_code"] = expect
+    if tool_name:
+        resolved["tool"] = tool_name
     return resolved, []
 
 
@@ -257,6 +323,23 @@ class PlanItem:
             "evidence": self.evidence,
             "verified": self.verified,
         }
+
+
+def _rollback(item: PlanItem, previous: PlanItem | None) -> PlanItem:
+    """证据没过时该项落到的状态：旧项保持原样，新项落到 pending。
+
+    刻意不回退成 blocked：blocked 是「主动判定做不成」，而这里只是「还没被证明」。
+    两者混用会让模型把「证据写法不对」误读成「这活干不了」。
+    """
+    if previous is None:
+        return PlanItem(id=item.id, title=item.title, status=STATUS_PENDING)
+    return PlanItem(
+        id=previous.id,
+        title=item.title or previous.title,
+        status=previous.status,
+        evidence=previous.evidence,
+        verified=previous.verified,
+    )
 
 
 @dataclass
@@ -347,9 +430,19 @@ class RunPlan:
 
     # ── 应用 ──────────────────────────────────────────────────────
     def apply(self, mode: str, raw_items: list) -> tuple[bool, list[str], dict]:
-        """校验并应用一次更新。返回 (是否成功, 失败原因, 结果摘要)。
+        """校验并应用一次更新。返回 (是否有变更落地, 逐项失败原因, 结果摘要)。
 
-        任何一项不通过 → 整体不落地（旧计划保持原样），由模型自行修正后重试。
+        两类失败要分开处理：
+
+        * **结构非法**（未知 id / 非法 status / 重复 id / 超限）→ 整批拒绝。
+          这类输入无法解释成一份计划，落地任何一部分都只是猜。
+        * **证据核不过**（done 但没证据 / 证据对不上本轮调用）→ **只回退这一项**，
+          其余项照常落地。被拒的项保持原状态（新项落到 pending），失败原因逐条返回。
+
+        为什么证据失败不再整批作废：模型习惯把「上一步 done + 下一步 in_progress」
+        写在同一个 batch 里，一条 bad evidence 会把合法的状态推进一起丢掉，
+        界面就永远停在第一步（真实 run 里 24% 的更新属于这种情况）。回退单项
+        既不放过假完成，也不连带惩罚已经开始的下一步。
         """
         if mode == MODE_SET:
             parsed, failures = self._validate_set(raw_items)
@@ -363,40 +456,53 @@ class RunPlan:
 
         # 证据核对：只对本次「变成 done」的项做，避免每轮重复校验历史项
         previous = {item.id: item for item in self.items}
-        evidence_failures: list[str] = []
+        rejected: list[str] = []
+        settled: list[PlanItem] = []
         for item in parsed:
             if item.status != STATUS_DONE:
                 item.verified = None
+                settled.append(item)
                 continue
             was_done = previous.get(item.id)
             if was_done is not None and was_done.status == STATUS_DONE and item.evidence is None:
                 # 已经是 done 且没给新证据：沿用上次的校验结论
                 item.verified = was_done.verified
                 item.evidence = was_done.evidence
+                settled.append(item)
                 continue
             if item.evidence is None:
-                evidence_failures.append(
+                rejected.append(
                     f"计划项「{item.title}」标为 done 但没有 evidence："
                     "完成必须能指向本轮真实的工具调用"
                 )
-                continue
-            resolved, reasons = resolve_evidence(item.evidence, self.facts)
-            if reasons or resolved is None:
-                evidence_failures.extend(
+            else:
+                resolved, reasons = resolve_evidence(item.evidence, self.facts)
+                if resolved is not None and not reasons:
+                    # 存解析后的证据（含命中的 tool_call_ids）：界面上能点回到底哪次调用
+                    item.evidence = resolved
+                    item.verified = True
+                    settled.append(item)
+                    continue
+                rejected.extend(
                     f"计划项「{item.title}」证据核验未通过：{reason}" for reason in reasons
                 )
-            else:
-                # 存解析后的证据（含命中的 tool_call_ids）：界面上能点回到底哪次调用
-                item.evidence = resolved
-                item.verified = True
+            # 回退：没有被证明做完的项不能留在 done 上
+            settled.append(_rollback(item, previous.get(item.id)))
 
-        if evidence_failures:
-            return False, evidence_failures, {}
+        before = [item.to_dict() for item in self.items]
+        after = [item.to_dict() for item in settled]
+        if after == before:
+            if rejected:
+                # 有项被拒且没有任何状态变化 → 按「这次更新没生效」返回：
+                # 不升 revision、不发事件，否则界面会为一次无效更新闪一下。
+                return False, rejected, {}
+            # 幂等重复提交（本来就是这个状态）：不算失败，但也不需要升 revision
+            return True, [], self.summary()
 
-        self.items = parsed
+        self.items = settled
         self.revision += 1
         self.updated_at = _now()
-        return True, [], self.summary()
+        return True, rejected, self.summary()
 
     def summary(self) -> dict:
         counts = {status: 0 for status in PLAN_STATUSES}
@@ -418,6 +524,14 @@ class RunPlan:
             "updated_at": self.updated_at,
             "items": [item.to_dict() for item in self.items],
         }
+
+    def unfinished(self) -> list[PlanItem]:
+        """还没落地的项（进行中 / 待处理）。blocked 不算——那是已经给出结论的项。"""
+        return [
+            item
+            for item in self.items
+            if item.status in (STATUS_IN_PROGRESS, STATUS_PENDING)
+        ]
 
     def unverified_done(self) -> list[str]:
         """标了 done 却没通过校验的项（理论上进不来；留作收尾断言）。"""

@@ -76,6 +76,8 @@ class Adapter:
                     message=body.message,
                     image_ids=body.image_ids,
                     upload_paths=body.upload_paths,
+                    attachment_paths=body.attachment_paths,
+                    workspace_paths=body.workspace_paths,
                     model_id=body.model_id,
                     reasoning_option_id=body.reasoning_option_id,
                     workspace_id=body.workspace_id,

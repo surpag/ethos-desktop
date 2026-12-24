@@ -27,10 +27,9 @@ from edith_backend.internal.agentstream.types import Event
 from edith_backend.internal.session.schema import create_schema
 from edith_backend.internal.session.store import SessionStore
 from edith_backend.internal.workspace.context import (
-    BindingRecord,
-    BindingState,
     ProbeReason,
     RootProbe,
+    WorkspaceRootState,
     WorkspaceUnavailableError,
     build_context,
 )
@@ -107,16 +106,14 @@ class _Source:
 
 
 def _ready_context() -> object:
-    return build_context(
-        BindingRecord(workspace_id=WORKSPACE, local_root=str(Path("C:/bound/ws1"))),
-        RootProbe(ProbeReason.OK),
-    )
+    return build_context(WORKSPACE, RootProbe(ProbeReason.OK))
 
 
 def _missing_error() -> WorkspaceUnavailableError:
+    # 用 PERMISSION_DENIED 而不是 NOT_EXISTS：目录不存在是**正常**状态
+    # （新工作区由执行链按需创建），不能用来验证 fail-closed。
     context = build_context(
-        BindingRecord(workspace_id=WORKSPACE, local_root=str(Path("C:/bound/gone"))),
-        RootProbe(ProbeReason.NOT_EXISTS, "stat: path does not exist"),
+        WORKSPACE, RootProbe(ProbeReason.PERMISSION_DENIED, "stat: access denied")
     )
     return WorkspaceUnavailableError(context)
 
@@ -219,9 +216,9 @@ def test_snapshot_failure_releases_both_leases() -> None:
             assert len(error_event) == 1
             assert error_event[0].error is not None
             assert error_event[0].error.type == "workspace_unavailable"
-            # 文案要能让用户动手：说清是哪个状态、该去检查绑定目录
-            assert "bound_missing" in error_event[0].error.message
-            assert "重新绑定" in error_event[0].error.message
+            # 文案要能让用户动手：说清是哪个状态、该去检查哪里
+            assert "denied" in error_event[0].error.message
+            assert "数据目录" in error_event[0].error.message
 
             # 没有把会话留在 in_progress（否则侧边栏会一直显示"还有没跑完的活"）
             assert harness.store.statuses == []
@@ -273,66 +270,64 @@ def test_run_can_start_again_after_snapshot_failure() -> None:
 # ---- 取数端与领域对象的接缝：真 store + 真服务，只有磁盘是临时目录 ----
 
 
-async def _workspace_db(*, local_root: str | None) -> aiosqlite.Connection:
+async def _workspace_db() -> aiosqlite.Connection:
     db = await aiosqlite.connect(":memory:")
     db.row_factory = aiosqlite.Row
     await create_workspace_schema(db)
     await db.execute(
-        "INSERT INTO workspaces (workspace_id, user_id, name, local_root) "
-        "VALUES (?, ?, ?, ?)",
-        (WORKSPACE, USER, "演示", local_root),
+        "INSERT INTO workspaces (workspace_id, user_id, name) VALUES (?, ?, ?)",
+        (WORKSPACE, USER, "演示"),
     )
     await db.commit()
     return db
 
 
-def test_capture_bound_root_missing_is_fail_closed(tmp_path: Path, monkeypatch) -> None:
-    """绑定目录不存在：状态 missing，**根仍是绑定路径**，绝不回退到 Volume。"""
-    monkeypatch.setenv("ETHOS_DATA_DIR", str(tmp_path / "data"))
+def test_capture_reports_not_created_and_creates_nothing(tmp_path: Path, monkeypatch) -> None:
+    """新工作区：状态 not_created，根指向 workspace-volumes/{id}，且此处不创建目录。"""
+    data = tmp_path / "data"
+    monkeypatch.setenv("ETHOS_DATA_DIR", str(data))
 
     async def go() -> None:
-        gone = tmp_path / "gone"
-        db = await _workspace_db(local_root=str(gone))
+        db = await _workspace_db()
         try:
             service = WorkspaceVolumeService(WorkspaceStore(db))
             context = await service.capture(USER, WORKSPACE)
 
-            assert context.state is BindingState.BOUND_MISSING
-            assert context.executable is False
-            assert context.root == str(gone)
-            assert "workspace-volumes" not in (context.root or "")
-            assert "not_exists" not in context.detail  # detail 是原始错误文本
+            assert context.state is WorkspaceRootState.NOT_CREATED
+            # 不存在是正常的：按需创建归执行链，所以仍可执行
+            assert context.executable is True
+            assert Path(context.root) == (data_root() / "workspace-volumes" / WORKSPACE).resolve()
+            assert not Path(context.root).exists()
             assert "stat" in context.detail
-            # 探测不创建目录
-            assert not gone.exists()
-
-            with pytest.raises(WorkspaceUnavailableError) as info:
-                raise WorkspaceUnavailableError(context)
-            assert "bound_missing" in str(info.value)
         finally:
             await db.close()
 
     asyncio.run(go())
 
 
-def test_capture_unbound_is_unchanged_and_creates_nothing(tmp_path: Path, monkeypatch) -> None:
-    """未绑定：状态 unbound，根仍指向 workspace-volumes/{id}，且此处不创建目录。"""
+def test_capture_non_directory_is_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    """工作区根被同名文件占住：状态 not_directory，**根不变**，且必须拒绝执行。"""
     data = tmp_path / "data"
     monkeypatch.setenv("ETHOS_DATA_DIR", str(data))
+    blocker = data / "workspace-volumes" / WORKSPACE
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("not a directory", encoding="utf-8")
 
     async def go() -> None:
-        db = await _workspace_db(local_root=None)
+        db = await _workspace_db()
         try:
             service = WorkspaceVolumeService(WorkspaceStore(db))
             context = await service.capture(USER, WORKSPACE)
 
-            assert context.state is BindingState.UNBOUND
-            assert context.executable is True
-            assert context.root is not None
-            assert Path(context.root) == (data_root() / "workspace-volumes" / WORKSPACE).resolve()
-            # 快照只拼字符串：按需创建仍归执行链（S1 不动）
-            assert not Path(context.root).exists()
-            assert context.detail == ""
+            assert context.state is WorkspaceRootState.NOT_DIRECTORY
+            assert context.executable is False
+            # 绝不回退到别的目录：根仍是那个（不可用的）位置
+            assert Path(context.root) == blocker.resolve()
+            assert "stat" in context.detail
+
+            with pytest.raises(WorkspaceUnavailableError) as info:
+                raise WorkspaceUnavailableError(context)
+            assert "not_directory" in str(info.value)
         finally:
             await db.close()
 

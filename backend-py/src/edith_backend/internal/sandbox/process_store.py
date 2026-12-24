@@ -113,6 +113,15 @@ def _locked(timeout: float = _LOCK_TIMEOUT):
         handle.close()
 
 
+def locked(timeout: float = _LOCK_TIMEOUT):
+    """跨进程排他锁的公开入口。
+
+    旁路记录（`job_store`）复用同一把锁：两处都是"读-合并-整文件替换"，
+    各持一把锁无法阻止两个文件之间的目录级竞态；共用后临界区只有几毫秒。
+    """
+    return _locked(timeout)
+
+
 def ledger_path() -> Path:
     return _root() / _LEDGER_NAME
 

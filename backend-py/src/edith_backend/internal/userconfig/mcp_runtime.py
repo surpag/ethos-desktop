@@ -20,6 +20,17 @@ logger = logging.getLogger(__name__)
 
 _UNSAFE_CHARS = re.compile(r"[^a-z0-9]+")
 
+# header 名必须是 HTTP token（RFC 7230）；旧数据里可能有非法名。
+_HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
+
+# header 值里可写的占位符：连接时替换成「设置 → Git 仓库」里那条 PAT。
+# 这样同一份凭据只存一处，用户不需要在 MCP 配置里再粘一次。
+TOKEN_PLACEHOLDER = "{{ETHOS_GITHUB_TOKEN}}"
+
+
+class MCPConfigError(Exception):
+    """MCP 配置本身有问题（可读原因，会被记入 `failures` 展示给用户）。"""
+
 
 def _toolset_name(server: MCPServer) -> str:
     """生成该 MCP 服务的工具集名称，用于给工具加前缀避免冲突。"""
@@ -94,9 +105,57 @@ class MCPToolContext:
         self._connections.clear()
 
 
-async def _connect_server(server: MCPServer, toolset_name: str) -> _ServerConnection:
+def _uses_token_placeholder(server: MCPServer) -> bool:
+    return any(TOKEN_PLACEHOLDER in header.value for header in server.headers)
+
+
+def _build_headers(server: MCPServer, token: str | None) -> dict[str, str]:
+    """把库里的 header 配置变成真正能发出去的 HTTP 头。
+
+    两条以前会互相放大的坑，在这里一起修掉：
+
+    1. **一条脏 header 拖垮整个服务**。之前是 `{h.name: h.value for ...}` 直接塞给
+       httpx，任何一条非 ASCII 值（例如用户把「令牌：ghp_...」整段粘进值里）都会让
+       `httpx.AsyncClient(headers=...)` 抛 `UnicodeEncodeError`，连接在发出请求之前就
+       失败，而 trace 里只剩一行看不出原因的编码错误。现在逐条校验、丢弃并记录名字。
+    2. **同一份凭据要在两处填**。值里写 `{{ETHOS_GITHUB_TOKEN}}` 时用「设置 → Git 仓库」
+       的 PAT 替换，MCP 侧不再存第二份密钥。
+    """
+    headers: dict[str, str] = {}
+    for header in server.headers:
+        name = header.name.strip()
+        value = header.value
+
+        if not _HEADER_NAME.fullmatch(name):
+            logger.warning("MCP server %s: 忽略非法 header 名 %r", server.name, name)
+            continue
+
+        if name.lower() == "authorization" and TOKEN_PLACEHOLDER in value:
+            if not token:
+                raise MCPConfigError(
+                    f"{server.name} 的 {name} 使用了 {TOKEN_PLACEHOLDER}，"
+                    "但还没有连接 GitHub：请先在「设置 → Git 仓库」填入 Personal Access Token"
+                )
+            value = value.replace(TOKEN_PLACEHOLDER, token)
+
+        if not value.isascii() or "\r" in value or "\n" in value:
+            # 非 ASCII / 换行不可能成为合法 HTTP 头。丢弃它，让剩下的头仍能工作。
+            logger.warning(
+                "MCP server %s: 忽略 header %r（含非 ASCII 或换行，无法作为 HTTP 头发送）",
+                server.name,
+                name,
+            )
+            continue
+
+        headers[name] = value
+    return headers
+
+
+async def _connect_server(
+    server: MCPServer, toolset_name: str, token: str | None = None
+) -> _ServerConnection:
     """连接一个 MCP 服务并列出工具，注册到连接对象。"""
-    headers = {h.name: h.value for h in server.headers}
+    headers = _build_headers(server, token)
 
     transport_cm = None
     http_client = None
@@ -175,15 +234,29 @@ def _call_result_text(result) -> str:
 class MCPRuntime:
     """连接用户启用的 MCP 服务，返回本次运行的工具上下文。"""
 
-    def __init__(self, mcp: MCP) -> None:
+    def __init__(self, mcp: MCP, resolve_git_token=None) -> None:
         self._mcp = mcp
+        # 只有服务里真的写了占位符才去读凭据，避免每个 run 都多一次无谓的查询。
+        self._resolve_git_token = resolve_git_token
+
+    async def _git_token(self, user_id: str, servers: list[MCPServer]) -> str | None:
+        if self._resolve_git_token is None:
+            return None
+        if not any(_uses_token_placeholder(server) for server in servers):
+            return None
+        try:
+            return await self._resolve_git_token(user_id)
+        except Exception as exc:  # noqa: BLE001 - 凭据读取失败不该拖垮整个 run
+            logger.warning("read git credential for MCP: %s", exc)
+            return None
 
     async def open_tools(self, user_id: str) -> MCPToolContext:
         context = MCPToolContext()
         servers = await self._mcp.list(user_id, enabled_only=True)
+        token = await self._git_token(user_id, servers)
         for server in servers:
             try:
-                connection = await _connect_server(server, _toolset_name(server))
+                connection = await _connect_server(server, _toolset_name(server), token)
             except Exception as exc:  # noqa: BLE001 - 单个服务连接失败跳过并记录
                 # 截断错误文本：鉴权失败（401）和网络超时的原文都可能很长，
                 # 但「哪个服务、什么类型、什么状态码」才是有用的那部分。

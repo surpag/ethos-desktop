@@ -1,13 +1,13 @@
-"""S3：面板直读的分类契约。
+"""面板直读的分类契约。
 
-这一层的核心不是"路径算得对不对"，而是**本地不可用时的处置**：
+只有两种结果，因为工作区根只有一个（`<data_root>/workspace-volumes/{id}`）：
 
-- `SANDBOX`：本地没有权威文件，交给沙箱（`skills/…`、未绑定、前缀之外）；
-- `READY`：本地路径已解析，存在性由调用方判断；
-- `UNAVAILABLE`：绑定目录没了，**必须报错**。
+- `SANDBOX`：不是工作区路径（`skills/…`、`uploads/…`、空路径），交给沙箱；
+- `READY`：工作区路径，已解析成真实路径。**存在性由调用方判断**——
+  目录还没建是新工作区的常态，由调用方 `is_dir()` 为假后回落到沙箱按需创建。
 
-把三者压成 `Path | None` 的后果是面板在绑定目录被移动后静默显示旧副本 ——
-用户会以为自己在看绑定目录。这组用例守的就是这条。
+把这两者压成 `Path | None` 的后果是没人能再加第三种情况；曾经"绑定目录不可用"
+就是第三种，现在它不存在了。
 """
 
 from __future__ import annotations
@@ -29,15 +29,6 @@ def backend(tmp_path: Path) -> LocalVolumeBackend:
     return LocalVolumeBackend(tmp_path / "volumes")
 
 
-@pytest.fixture
-def bound(backend: LocalVolumeBackend, tmp_path: Path) -> Path:
-    root = tmp_path / "my-project"
-    root.mkdir()
-    (root / "app.py").write_text("x", encoding="utf-8")
-    backend.bind_local_root(WS, str(root))
-    return root
-
-
 # ---- 交给沙箱 ----
 
 
@@ -46,92 +37,55 @@ def test_non_workspace_paths_go_to_sandbox(backend, relative: str) -> None:
     assert backend.lookup_workspace_path(relative).kind is LocalLookupKind.SANDBOX
 
 
-def test_unbound_missing_copy_goes_to_sandbox(backend) -> None:
-    """未绑定且副本目录还没建出来：正常状态，沙箱会按需初始化（同改造前）。"""
-    lookup = backend.lookup_workspace_path(f"workspace/{WS}/a.txt")
-    assert lookup.kind is LocalLookupKind.SANDBOX
-    assert lookup.fallback_allowed is True
-
-
 # ---- READY ----
 
 
-def test_unbound_existing_copy_is_ready_and_may_fallback(backend, tmp_path: Path) -> None:
-    copy = tmp_path / "volumes" / WS
-    copy.mkdir(parents=True)
+def test_workspace_path_is_ready_even_when_dir_missing(backend, tmp_path: Path) -> None:
+    """目录还没建也是 READY：存在性交给调用方，避免把「新工作区」判成故障。"""
     lookup = backend.lookup_workspace_path(f"workspace/{WS}/a.txt")
     assert lookup.kind is LocalLookupKind.READY
-    assert lookup.path == copy / "a.txt"
-    # 未绑定：本地没有某个文件时仍然可以回落沙箱（两者是同一份数据）
-    assert lookup.fallback_allowed is True
-
-
-def test_bound_path_is_ready_and_must_not_fallback(backend, bound: Path) -> None:
-    """绑定态的关键不是路径对不对，而是 fallback_allowed=False。"""
-    lookup = backend.lookup_workspace_path(f"workspace/{WS}/app.py")
-    assert lookup.kind is LocalLookupKind.READY
-    assert lookup.path == bound / "app.py"
+    assert lookup.path == tmp_path / "volumes" / WS / "a.txt"
+    # 本地确实没有这个文件——调用方如实返回空/404，不回落
+    assert not lookup.path.exists()
     assert lookup.fallback_allowed is False
+    assert lookup.root == tmp_path / "volumes" / WS
 
 
-def test_bound_root_itself_is_ready(backend, bound: Path) -> None:
+def test_ready_carries_root_for_real_path_guard(backend, tmp_path: Path) -> None:
+    """`root` 必须给出来：越界核验看的是真实落点，不是逻辑路径。"""
     lookup = backend.lookup_workspace_path(f"workspace/{WS}")
     assert lookup.kind is LocalLookupKind.READY
-    assert lookup.path == bound
-
-
-# ---- UNAVAILABLE ----
-
-
-def test_bound_root_removed_is_unavailable_not_none(backend, bound: Path) -> None:
-    """绑定目录被移动/删除：必须能区分出来，而不是"本地没有，去读沙箱"。"""
-    import shutil
-
-    shutil.rmtree(bound)
-
-    lookup = backend.lookup_workspace_path(f"workspace/{WS}/app.py")
-    assert lookup.kind is LocalLookupKind.UNAVAILABLE
-    assert lookup.fallback_allowed is False
-    assert "不可用" in lookup.detail
-
-
-def test_unbound_root_removed_is_still_sandbox(backend, tmp_path: Path) -> None:
-    """未绑定时"目录不存在"是常态（新工作区），不能被当成故障。"""
-    assert not (tmp_path / "volumes" / WS).exists()
-    lookup = backend.lookup_workspace_path(f"workspace/{WS}/a.txt")
-    assert lookup.kind is LocalLookupKind.SANDBOX
-
-
-# ---- 前缀 ----
-
-
-def test_prefix_maps_virtual_layer_to_local(tmp_path: Path) -> None:
-    """`workspace/{id}/Data/a.txt` ↔ `local_root/a.txt`（前缀是虚拟视图多出来的一层）。"""
-    root = tmp_path / "Data"
-    root.mkdir()
-    backend = LocalVolumeBackend(tmp_path / "volumes")
-    backend.bind_local_root(WS, str(root), prefix="Data")
-
-    inside = backend.lookup_workspace_path(f"workspace/{WS}/Data/a.txt")
-    assert inside.kind is LocalLookupKind.READY
-    assert inside.path == root / "a.txt"
-
-    outside = backend.lookup_workspace_path(f"workspace/{WS}/other/a.txt")
-    assert outside.kind is LocalLookupKind.SANDBOX
+    assert lookup.path == tmp_path / "volumes" / WS
+    assert lookup.root == tmp_path / "volumes" / WS
 
 
 # ---- 安全 ----
 
 
-def test_traversal_is_not_resolved_to_local(backend, bound: Path) -> None:
-    """`..` 在剥离前缀之后出现时必须放弃本地直读，不能拼出根外路径。"""
-    lookup = backend.lookup_workspace_path(f"workspace/{WS}/../../../etc/passwd")
-    assert lookup.kind is LocalLookupKind.SANDBOX
+@pytest.mark.parametrize(
+    "relative",
+    [
+        f"workspace/{WS}/../../../etc/passwd",
+        f"workspace/{WS}/..",
+        "workspace//a.txt",
+        "workspace",
+    ],
+)
+def test_unsafe_or_incomplete_paths_fall_back(backend, relative: str) -> None:
+    assert backend.lookup_workspace_path(relative).kind is LocalLookupKind.SANDBOX
+
+
+def test_nested_subpath_is_allowed(backend, tmp_path: Path) -> None:
+    lookup = backend.lookup_workspace_path(f"workspace/{WS}/src/app/main.py")
+    assert lookup.kind is LocalLookupKind.READY
+    assert lookup.path == tmp_path / "volumes" / WS / "src" / "app" / "main.py"
 
 
 # ---- 兼容视图 ----
 
 
-def test_resolve_workspace_path_still_returns_path_or_none(backend, bound: Path) -> None:
-    assert backend.resolve_workspace_path(f"workspace/{WS}/app.py") == bound / "app.py"
+def test_resolve_workspace_path_returns_path_or_none(backend, tmp_path: Path) -> None:
+    assert backend.resolve_workspace_path(f"workspace/{WS}/app.py") == (
+        tmp_path / "volumes" / WS / "app.py"
+    )
     assert backend.resolve_workspace_path("skills/x") is None

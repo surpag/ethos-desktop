@@ -14,6 +14,7 @@
 | 类别 | 位置 | 判据 |
 | --- | --- | --- |
 | **仍在生效的方案与裁决记录** | 本目录根下 | 它回答的是「为什么这样定」，代码本身回答不了；结论仍然适用 |
+| **带数据的调查记录** | `investigations/` | 排障/性能调查：只记录测得的事实与证据等级，推断与待验证项分开标注 |
 | **已废弃的设计稿** | `archive/` | 前提已经不成立，只能当历史读 |
 
 | 文档 | 主题 |
@@ -24,6 +25,9 @@
 | `workspace-local-root-p0-preplan.md` | 工作区 local_root 补绑定 pre-plan：只读核验 + junction/MSYS 实测、`resolve()` 判定缺陷（比较前只解析了一侧）、宿主路径泄漏、P0 范围与验收表。§11.8 是实施记录：**路径契约阶段已完成，沙箱层接入（命令/Git）尚未开始** |
 | `design/browser-architecture.md` | 内置浏览器与 Browser Agent：阶段 0 技术设计（对方案的 7 处修正）+ 阶段 3~8 实施记录（工具注册、快照/ref、预算分页、控制权、下载策略、Trace/E2E）。§13 起是逐阶段验证数据 |
 | `design/browser-model-tasks.md` | 阶段 8 的五组真实模型任务：发送话术、期望轨迹、A/B/C 判定与记录表。**尚未运行**（无模型凭据），阶段结论按 PARTIAL |
+| `investigations/windows-srt-per-command-overhead.md` | Windows 上 ASRT 每条命令约 115 秒的固定初始化：A–E 对照数据、`wfp verify` 32 秒、ACL 零写入、`allowWrite` 规模无关、ETHOS 每命令一个新 session。含上游 Issue 草稿与三级证据标注 |
+| `engineering/agent-execution-improvement.md` | Agent 执行能力长期问题清单：两个目标（准确性/执行速度）、六个方向、四道判断、指标口径（含 53 vs 52 的差异来源）、评测集缺口。**新增/推进优化前先查这里，避免重复分析** |
+| `engineering/investigations/shell-write-overhead.md` | 用 `python - <<EOF` 改源码而不走 `sandbox_edit_file` 的调查：三条 trace 横切数据、五个可能原因逐条核实、`input_digest` 截断导致的证据缺口、最小改造候选（先实测 M0，再改描述/加提示） |
 
 `archive/` 存的是 2026-11-12 之前的设计稿。它们大多描述的是「云端多租户 Agent
 平台」这条路线，而桌面版走的是相反方向：单用户、本机执行、无远端沙箱、无对象
