@@ -83,12 +83,40 @@ _resolved: BackendCapability | None = None
 #: 失败也缓存：否则每次工具调用都会重新跑 `srt --version` / `npm prefix -g`
 #: （每个命令多几百毫秒到几秒），而重装后端本来就要求重启应用。
 _failure: tuple[str, str] | None = None
+#: 延后行为验证的候选后端（`resolve(verify=False)`）：只看过 `probe_asrt` 与 ACL，
+#: 还没跑 `verify_asrt`。调用方随后真的把 ASRT 长驻会话跑起来，才算确认可用
+#: （`confirm_asrt_session()`）——用真实策略会话启动代替一次独立探针 echo，
+#: 省掉首条命令前的 60–130s 重复冷启动；会话起不来则 fail-closed，不回退未验证路径。
+_pending: BackendCapability | None = None
 
 
 def reset() -> None:
-    global _resolved, _failure
+    global _resolved, _failure, _pending
     _resolved = None
     _failure = None
+    _pending = None
+
+
+def verified_backend() -> str | None:
+    """已经过行为验证（或无需验证的 host）的后端 kind；只有 pending/未探测返回 None。"""
+    return _resolved.kind if _resolved is not None else None
+
+
+def confirm_asrt_session() -> None:
+    """ASRT 长驻会话已实际跑通（watcher 就绪/命令已返回）：据此认定行为验证通过。
+
+    只对 `resolve(verify=False)` 留下的 `_pending` 生效；不能覆盖已缓存失败
+    （失败后必须显式 `reset()`，与 `verify_asrt` 缓存失效口径一致）。
+    """
+    global _resolved, _pending
+    if _failure is not None:
+        return
+    if _resolved is not None:
+        _pending = None
+        return
+    if _pending is not None:
+        _resolved = _pending
+        _pending = None
 
 
 def _requested() -> str:
@@ -117,14 +145,22 @@ def _unsafe_host_capability() -> BackendCapability:
     )
 
 
-def resolve() -> BackendCapability:
-    """选定后端并缓存。不可用时抛 `SandboxUnavailable`（而不是返回 None）。"""
-    global _resolved, _failure
+def resolve(*, verify: bool = True) -> BackendCapability:
+    """选定后端并缓存。不可用时抛 `SandboxUnavailable`（而不是返回 None）。
+
+    `verify=False` 只跳过 ASRT 的独立行为验证（`verify_asrt`），保留 `probe_asrt`
+    与敏感目录 ACL 加固；返回的候选进入 `_pending`，由真实会话启动成功后的
+    `confirm_asrt_session()` 转正。调用方必须保证：若随后会话启动失败，**不得**
+    回退到未验证的一次性执行路径（fail-closed）。
+    """
+    global _resolved, _failure, _pending
     if _resolved is not None:
         return _resolved
     if _failure is not None:
         message, reason = _failure
         raise SandboxUnavailable(message, reason=reason)
+    if not verify and _pending is not None:
+        return _pending
 
     requested = _requested()
     if requested in ("off", "none", "disabled"):
@@ -154,15 +190,16 @@ def resolve() -> BackendCapability:
         # 二级探测：**真跑一次**再认定可用。`srt --version` 通过但初始化卡死的
         # 机器是真实存在的（Windows 未提权时 acl grant 会挂到 600s 超时）。
         if candidate.kind == "asrt":
-            ok, detail_text = verify_asrt(candidate)
-            if not ok:
-                audit.record_refusal(
-                    reason=SandboxUnavailable.INIT_FAILED,
-                    detail=f"ASRT 行为验证失败：{detail_text}",
-                )
-                failures.append(f"{candidate.name}: {detail_text}")
-                verify_failed = True
-                continue
+            if verify:
+                ok, detail_text = verify_asrt(candidate)
+                if not ok:
+                    audit.record_refusal(
+                        reason=SandboxUnavailable.INIT_FAILED,
+                        detail=f"ASRT 行为验证失败：{detail_text}",
+                    )
+                    failures.append(f"{candidate.name}: {detail_text}")
+                    verify_failed = True
+                    continue
             # 家目录敏感目录的读拒绝**不能**交给 ASRT：它要给 parent（用户主目录）
             # 加 ACE，而那一步在 srt-win 0.0.83 上会空转（见 win_acl 模块）。
             # 这里自己加固；加不上就拒绝执行——否则沙箱进程能读到 SSH 私钥。
@@ -179,6 +216,10 @@ def resolve() -> BackendCapability:
             rec_ok, rec_detail = win_acl.reconcile(windows_acl_denied_paths())
             if not rec_ok:
                 logger.warning("sandbox_acl_reconcile_failed detail=%s", rec_detail)
+            if not verify:
+                _pending = candidate
+                return candidate
+            _pending = None
         _resolved = candidate
         if candidate.kind == "host":  # pragma: no cover - 仅测试路径
             logger.warning(
@@ -243,6 +284,8 @@ def plan(
     extra_domains: tuple[str, ...] = (),
     extra_env: dict[str, str] | None = None,
     purpose: str = "shell",
+    defer_asrt_verify: bool = False,
+    record_audit: bool = True,
 ) -> ExecPlan:
     """生成本次执行计划；后端不可用时抛 `SandboxUnavailable`（fail-closed）。
 
@@ -257,7 +300,7 @@ def plan(
             "未找到可用的 shell（Windows 需要 Git for Windows 的 bash）",
             reason=SandboxUnavailable.NOT_SUPPORTED,
         )
-    backend = resolve()
+    backend = resolve(verify=not defer_asrt_verify)
 
     if backend.kind == "asrt":
         # **每次生成 ExecPlan 前**都核对真实 DACL。目录可能在 resolve 之后才出现
@@ -357,21 +400,22 @@ def plan(
             f"未知的隔离后端类型：{backend.kind}", reason=SandboxUnavailable.INIT_FAILED
         )
 
-    audit.record_start(
-        backend=plan_.backend,
-        backend_version=plan_.backend_version,
-        policy_digest=plan_.policy_digest,
-        policy_version=plan_.policy_version,
-        command=command,
-        cwd=str(cwd),
-        workspace_root=plan_.workspace_root,
-        session_id=session_id,
-        workspace_id=workspace_id,
-        dropped_env=plan_.dropped_env,
-        injected_env=plan_.injected_env,
-        purpose=purpose,
-        background=background,
-    )
+    if record_audit:
+        audit.record_start(
+            backend=plan_.backend,
+            backend_version=plan_.backend_version,
+            policy_digest=plan_.policy_digest,
+            policy_version=plan_.policy_version,
+            command=command,
+            cwd=str(cwd),
+            workspace_root=plan_.workspace_root,
+            session_id=session_id,
+            workspace_id=workspace_id,
+            dropped_env=plan_.dropped_env,
+            injected_env=plan_.injected_env,
+            purpose=purpose,
+            background=background,
+        )
     return plan_
 
 

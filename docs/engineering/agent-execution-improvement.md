@@ -45,7 +45,7 @@
 |---|---|---|---|---|---|---|---|---|---|
 | 1 | 工具选择 / 文件操作 | 用 `python - <<EOF` heredoc 做「读-替换-写回」，而不走 `sandbox_edit_file` | 三条 trace 横切：花房 36 条 / 312.4s、`50c165b4` 87 条 / 1667.0s、`85070560` 12 条 / 51.1s；**M0 实测（2026-12-14）：27 工具 1 次 + 71 工具单处 3 次 + 71 工具三处 4 次，全部选 `edit_file`（批量 `edits`）；C3（2026-12-18）：两文件各两处 + 真实 unittest，3/3 有效样本选 `edit_file`，`shell_edit=0`** | 历史跨三类任务；当前受控任务（单/多文件、多编辑点、构建验证）均不复现 | 中：heredoc 无唯一性校验，`str.replace` 可误改多处或静默改不到 | 单条 6–38s（含 srt 启动），合计约 2030s | P1 | **已实测（M0-A/B/C1/C2/C3 共 15/15 全 A）·暂不改造**；剩余变量：历史运行时是否真正暴露过 `edit_file`、技能注入/前序上下文影响 | `investigations/shell-write-overhead.md` §8.6 |
 | 2 | 文件与代码操作 | 全量重写文件（51 次 / 352KB / 均值 6.9KB / 峰值 32.4KB） | 花房 trace `sandbox_write_file` 51 次 | 长任务 | 低（结果正确） | 中：每次整篇重写进入下一轮 prompt，是上下文从 10 万涨到 33 万的主因之一 | P1 | 已取证·待改造 | 同上 §6 |
-| 3 | 上下文管理 | 周期性压缩不触发，仅撞 `0.8×window` 红线才压 | 全库 52 个有 token 的 run：越线 3 个且全部 0 次压缩，可省 input 61M | 少数长任务，但占全库 input 的 **78.7%** | 中：过度压缩会丢任务目标与已完成步骤 | 高：3 个 run 合计 176.7M input | P1 | 已取证·暂缓（等 #1 验收后进） | `investigations/context-compaction.md`（待建） |
+| 3 | 上下文管理 | 周期性压缩不触发，仅撞 `0.8×window` 红线才压 | 全库 52 个有 token 的 run：越线 3 个且全部 0 次压缩，可省 input 61M；12-23 花房 run `6dd1d790`：224 轮 `llm_call`，上下文 2.6 万→30 万 token 线性增长、0 次压缩，单 run input 合计 3800 万 token | 少数长任务，但占全库 input 的 **78.7%** | 中：过度压缩会丢任务目标与已完成步骤 | 高：3 个 run 合计 176.7M input | P1 | **已改造·待验收**（2026-12-24：run 内压缩新增 0.3 软触发线 + 20 轮冷却，0.8 硬线语义不变；`test_inline_compact.py` 14 passed、相关回归 117+60 passed；真实任务 A/B 未跑，收益待实测） | 本文 §9.4 |
 | 4 | 工具选择 | 同参浏览器快照重复（22 次里 19 次） | `85070560` trace；12-03 复盘 §5.2 | 浏览器类任务 | 低（不可用只读缓存，会拿过期 ref） | 低 | P2 | 已取证·暂缓 | — |
 | 5 | 结果验证 | 验证粒度过细（46 次开同一页面、31 次全量构建） | 花房 trace；11-30 复盘 §3.2 | 长任务 | 中：合并验证会削弱"看结果"的证据链 | 高 | P2 | 已取证·暂缓 | — |
 | 6 | 执行调度 | 命令内 `sleep` 盲等 | 花房 44 条；`85070560` 10 条 | 需等待服务就绪的任务 | 低 | 中：花房累计 625.7s | P1 | 已改造·待验收（提示 + 服务端 wait；采纳率未验证） | 12-03 复盘 |
@@ -99,7 +99,7 @@
 | P1 | shell 写文件 / 工具选择 | M0-A/B/C1/C2/C3 共 15/15 全为 A，暂不改 Prompt 与执行引擎；剩余变量只剩"历史运行时是否存在 `edit_file`"与技能注入/前序上下文 |
 | P1 | Shell 启动成本与重复只读调用 | C3 实测 ASRT 单次 shell 冷启动 60–160s；12-19 花房 trace（#12）63 次 `run_shell` 137m50s / 墙钟 153m37s，浏览器/构建/截图 33 次 101.9m；2026-12-20 已实现 ASRT 长驻会话复用（`asrt_session.py`，实测后续命令 1.0–1.4s，见 §9.3），批量提示收益另待 A/B |
 | 已验收 | 命令超时预算剥离 ASRT 启动成本（#13） | 2026-12-20 完成：真实 ASRT 下 5s 预算的 `echo` 68.9s 后 exit=0；见 §9.2 |
-| P1 | 上下文周期压缩 | 收益数据已有，暂缓实现 |
+| 已改造·待验收 | 上下文周期压缩（#3） | 2026-12-24：run 内压缩加 0.3 软触发线（`INLINE_COMPACT_SOFT_RATIO`）+ 20 轮冷却，0.8 硬线不变；单测与回归通过，收益与质量门槛待真实任务对照（见 §9.4） |
 | P1 | 全量文件重写 | 先确认 `edit_file` 实际使用与能力 |
 | P1 | trace 可诊断性（截断） | 与 M0 同源：本次靠运行时插桩才拿到工具清单，trace 自己给不出；C3 发现 `output_digest` 截断也会让下游解析/证据字段失真 |
 | P2 | 重复浏览器快照 | 后续研究 |
@@ -185,7 +185,7 @@
 
 **改动**：
 - 新增 `sandbox/asrt_session.py`：`AsrtShellSession`（文件队列协议、超时/外部取消只杀当前子命令、就绪等待、关闭/清理）+ 进程级注册表（键 = owner/事件循环/沙箱根/策略指纹/策略版本/settings/shell；`LocalSandbox.kill()` 与 `atexit` 回收，空闲 15 分钟回收）。沙箱内 watcher 另带 30 分钟空闲自退出兜底（实测 `ab_run` 强杀后端会绕过 `atexit` 留下孤儿 srt 会话；watcher 自退出后 srt 才能走 `cleanupAfterCommand()`）。
-- `sandbox/local.py`：`LocalCommands.run` 在 `asrt_session.can_reuse` 成立时走会话（前台、Win32、`backend=asrt`、无逐命令 `envs`、有 settings/shell），其余仍走一次性 `srt`（后台任务、git 服务端注入环境、策略变化等语义不变）；会话启动失败回退一次性路径；`LocalSandbox.kill()` 额外关闭本会话全部 ASRT 会话。
+- `sandbox/local.py`：`LocalCommands.run` 在 `asrt_session.can_reuse` 成立时走会话（前台、Win32、`backend=asrt`、无逐命令 `envs`、有 settings/shell），其余仍走一次性 `srt`（后台任务后续见 9.6；git 服务端注入环境、策略变化等语义不变）；会话启动失败回退一次性路径；`LocalSandbox.kill()` 额外关闭本会话全部 ASRT 会话。
 - `isolation/manager.py`：`ExecPlan.settings_path` 暴露 settings 路径供会话复用。
 - `isolation/capabilities.py`：`VERIFY_TIMEOUT_SECONDS` 120 → 300。依据：12-19 实测启动已到 115–150s，12-20 本机 `verify_asrt()` 因 130s 启动在 120s 超时被误判不可用（fail-closed 会让整个会话拒绝执行 shell）；300s 给实测上界 2 倍余量，真卡死（600s）仍会判失败。
 - 开关：`ETHOS_ASRT_SESSION_REUSE=0/false/off/no` 关闭复用（全部回退一次性 srt）；默认开启。
@@ -204,4 +204,87 @@
 - 解读与边界：单次运行行为有波动——新组每次 shell 变便宜后模型更愿意用 shell 探路（23→42 条、轮次/ token 上升），所以这组数据**只支持**「同一任务下 SRT 启动次数与 shell 累计耗时塌缩、墙钟下降 72%」，**不支持**「token 下降/命令数不变」的结论。首次命令仍付「verify_asrt 约 130s + 会话启动约 130s = 251.6s」（后续可评估把能力验证结果缓存或并入会话初始化）。产物：`d:/agent/ab-shell-timeout/reuse-on/`（`ab-A.json`、`compare-report.md`、`trace-old.json`、`trace-new.json`、`final-old.md`、`final-new.md`）。
 - 附带修正：会话复用后 `run_shell` 的批量提示文案已同步改为「减少往返与输出截断成本」，不再声称"每条命令 1–2 分钟启动开销"（该前提只对回退的一次性路径成立）；`ETHOS_SHELL_BATCH_HINT` 开关保留。
 
-**已知边界（如实记录）**：① 会话仍持有 srt-win session 与持久 ACL 直到关闭/空闲回收（与 ASRT 自身 ACL 跨会话保留的现状同量级，未新增权限）；② 会话内命令共享同一策略的网络/文件边界，策略指纹变化即不复用；③ 后台 `runInBackground=true` 仍走一次性 srt（启动成本对该类长驻服务可忽略）；④ 逐命令 `envs` 不走会话（保持一次性语义）；⑤ 会话空闲轮询仍在沙箱内跑常驻 bash（约 0.2s/轮 `read -t`，零进程创建）；⑥ 后端首次 shell 仍要等 `verify_asrt` 约 130s；⑦ 复用后模型可能更愿意起多条 shell（单次 run 的 Token/调用数波动，窗口内需一起看质量门槛）。
+**已知边界（如实记录）**：① 会话仍持有 srt-win session 与持久 ACL 直到关闭/空闲回收（与 ASRT 自身 ACL 跨会话保留的现状同量级，未新增权限）；② 会话内命令共享同一策略的网络/文件边界，策略指纹变化即不复用；③ 后台 `runInBackground=true` 在 9.6 已改为复用长驻会话（回退一次性 srt 仅用于非 asrt / 开不出会话 / 逐命令 `envs` 场景）；④ 逐命令 `envs` 不走会话（保持一次性语义）；⑤ 会话空闲轮询仍在沙箱内跑常驻 bash（约 0.2s/轮 `read -t`，零进程创建）；⑥ 后端首次 shell 仍要等 `verify_asrt` 约 130s；⑦ 复用后模型可能更愿意起多条 shell（单次 run 的 Token/调用数波动，窗口内需一起看质量门槛）。
+
+### 9.4 #3 上下文周期压缩：run 内软触发线（2026-12-24）
+
+**证据（确定，来自 `edith-v2.db`）**：
+- 12-23 花房 run `6dd1d790`：`llm_call` 224 次，估算上下文从第 1 轮 26,367 token 线性涨到最后一轮 300,725 token，input 合计 **37,985,050 token**；`trace_steps` 中 `summary/inline_compact` 步骤 **0 条**。
+- 同日下午 run `b0d867c1`：125 次 `llm_call`，29,637→296,583 token，input 合计 19,853,795 token，同样 0 次压缩。
+- 原因：run 内压缩只挂在 `TOOL_CONTEXT_BUDGET_RATIO=0.8`（1M 窗口 → 预算约 80 万 token）的硬线上；对花房这种 20~30 万 token 的长任务永远够不到。而代码自己的注释与历史摘要触发线都写着「0.3 = 该压了」。`llm_call` 耗时只占墙钟 17.7%（637s/3592s），所以这项改动的主要收益是 **input token 成本**，对墙钟的预期收益有限。
+
+**改动**（`backend-py/src/edith_backend/internal/agentrun/execution.py`）：
+- 新增 `INLINE_COMPACT_SOFT_RATIO = 0.3`（与 `HISTORY_THRESHOLD_RATIO` 同口径，单测锁住二者相等）与 `INLINE_COMPACT_COOLDOWN_ROUNDS = 20`。
+- 新增纯函数 `_inline_compact_trigger(estimated, budget, soft_budget, compacts_done, max_compacts, round_index, last_compact_round, cooldown_rounds)`：硬线 `>0.8×window` 行为与旧实现完全一致（不看冷却；次数用尽或压不动 → `context_budget_exhausted` 收尾）；软线 `>0.3×window` 且在冷却之外、次数未用尽 → 返回 `"soft"`。
+- 循环内压缩调用点改用该函数；无论压缩成败都推进冷却起点（失败不每轮重试）；`_compact_in_memory` 新增 `trigger` 参数，写进摘要步骤 `metadata["trigger"]`（`soft`/`budget`），日志改为 `inline_compact trigger=... tokens_before/after`；`_run_meta` 增加 `inline_compacts`（仅 >0 时出现）。
+- 顺带修复：预算在首轮 LLM 调用前就 break 时收尾层读未赋值的 `finish_reason` → `UnboundLocalError`（循环前补初值；软线让压缩路径更早被走到，这条潜在崩溃必须先修）。
+
+**质量门槛（不牺牲准确性的设计）**：压缩仍是既有「整段替换成摘要」：指令留 `messages[0]`、摘要独立 system 条且保留 `plan_block`（计划状态不压掉）、最近窗口按 turn 对齐逐字节保留、孤立 tool 结果自检拒绝；失败/空摘要原样返回不改历史。次数上限仍为 `MAX_INLINE_COMPACTS = 3`。
+
+**测试（可复现）**：`tests/test_inline_compact.py` 新增 6 条——软线口径与历史阈值一致、软线在 300k~800k 之间触发且严格大于、硬线优先且次数用尽返回 None、冷却轮数生效、`trigger` 参数透传、以及两条 `chat()` 循环级用例（首轮即越软线 → 以 `trigger="soft"` 触发压缩并正常 `completed`；越硬线且压缩失败 → `context_budget_exhausted`）。结果：`test_inline_compact.py` 14 passed；压缩/计划/用量/trace 相关回归 117 + 60 passed（host 后端，约 8s）。
+
+**未验证边界（如实记录）**：① 真实任务 A/B 未跑——收益（input 降幅）与质量（是否因提前压缩丢失任务细节导致重复劳动）均待下次花房 run 实测，trace 里按 `summary/inline_compact.metadata.trigger` 与 `completion.metadata.inline_compacts` 统计；② 对 12-23 这类「收尾时才越 30 万」的 run，软线触发在最后 1 轮，本身几乎不省 token，收益体现在更长 run；③ 每次软压缩会使前缀缓存失效一次，若实测 `cached` 命中率明显下降，再评估抬高软线比例（如 0.4）或加大冷却。
+
+### 9.5 跨任务性能守门（2026-12-24）
+
+「不管什么任务都要有较好性能」不能靠单样本补丁，先要有一个对**所有任务同一口径**的健康度视图。
+新增 `backend-py/scripts/perf_report.py`（只读记分卡）与 `tests/test_perf_report.py`：
+
+- 统一口径（每条 run）：墙钟、`llm_call` 次数/耗时/占比、shell 工具次数/耗时/中位/首条/最长、`llm_call.metadata.tokens` 总和与峰值、`summary/inline_compact` 压缩次数与 `trigger` 分布、`sandbox_audit` 后端分布与 timeout。
+- 四类告警：`asrt_session_reuse_ineffective`（shell≥5 且中位≥30s）、`first_shell_cold_start`（首条 shell≥60s）、`slow_shell_commands_dominate`（≥10 条慢命令且占 shell ≥80%、占墙钟 ≥50%）、`over_soft_context_without_compact`（单轮 >30 万 token 且 0 压缩）。
+- 默认开关守卫（同文件测试）：ASRT 会话复用默认开、`ASRT_STARTUP_GRACE_S>0`、`VERIFY_TIMEOUT_SECONDS≥300`、`INLINE_COMPACT_SOFT_RATIO==HISTORY_THRESHOLD_RATIO`、run_shell 批量提示默认开、全局按名杀浏览器拦截名单非空——任何一项被改回关闭都会在单测阶段失败。
+- 现有基线（2026-12-24，最近 12 条 run）：shell 18837s / llm 4114s；`#12` 生效后的 `6dd1d790` shell 中位 0.7s；剩余**通用固定成本** = 每会话首条 shell 冷启动 72–165s（ASRT 每会话一次；首次后端进程还要 `verify_asrt`）与后台任务仍走一次性 srt（`#12` 遗留）；**长任务大头**仍是模型侧构建/验证长命令（`#5`，需质量门槛）。这两块是下一轮通用优化的目标。
+
+### 9.6 #12 遗留：后台任务接入 ASRT 长驻会话（2026-12-24）
+
+**目标**：`runInBackground=true` 不再每条后台命令各起一次 `srt` 冷启动（约 65–150s/条），而是复用前台同一条长驻 ASRT 会话；同时不破坏后台进程台账的归属、存活、终止与清理语义。
+
+**协议（`sandbox/asrt_session.py` watcher 扩展）**：
+- 宿主在会话目录建 `bg/<id>/`（`payload` / `cwd` / `log`）后原子创建 `launch`；watcher 以子 shell 启动命令（输出直写日志文件），写 `pid`（msys）、`winpid`（Windows PID，经 `/proc/$!/winpid`）、`started`；子 shell 退出时把退出码写 `rc`。
+- 终止：宿主写 `kill`，watcher 在**外循环与前台命令等待内循环**里都用 `taskkill //PID <winpid> //T //F`（非 win32 回退 `kill -KILL`）结束后台进程树并写 `killed`；因此前台命令执行期间也能停后台服务。
+- 会话生命周期：后台任务运行期间宿主监控 task 每 2s 写 `$Q/hb`，watcher 收到才刷新空闲计时（30 分钟 IDLE 兜底仍保留：宿主崩溃后失联 → 自退出并 `bg_cleanup` 清理后台进程）；`_prune` 在有活跃后台任务（`rc`/`killed` 都未写）时不按 15 分钟空闲回收；同步关闭会话前先写 `kill` 等 `killed`，避免直接杀 srt 留下孤儿。
+
+**台账/Job 语义（`sandbox/processes.py` + `jobs.py` + `sandbox/local.py`）**：
+- `BackgroundProcess` 新增 `manager`（`""` legacy / `"asrt-session"`）与 `exit_path`（`rc` 文件）。会话托管条目的 pid 在 srt-sandbox 账户下，宿主**不再**对其做 `_inspect`/`terminate_verified`（同号可能是无关宿主进程）；存活/退出码看 `rc`/`killed`，终止走 `session_background_terminate()` 文件协议（fail-closed，超时不让杀）。legacy 宿主进程路径完全不变。
+- 新增 `register_session` / `reap_session`（异步监控 task，退出码 `rc`→`jobs.finish`，台账摘除；被 kill/release 摘除后监控立即停，不覆盖 `STOPPED`）、`registry.forget/contains`、`jobs.finish_pid`（`list()` 比监控先看到 `rc` 时落真实退出码）。
+- `recover`/`retry`/`describe`：会话托管记录只看退出文件；有 `rc`/`killed` 判 gone 删记录，无则保留 `suspected`/`unknown`、不杀（fail-closed；不会拿沙箱内 pid 去探测宿主进程）。
+- `LocalCommands.run` 后台分支：`can_reuse(background=True)` 成立时走 `run_session_background`，登记/建 Job/启动监控；会话都起不来（`AsrtSessionUnavailable`）回退既有一次性 `srt` 路径；会话已就绪后启动失败（`AsrtSessionDied`）**不自动回退**（可能已有副作用，避免后台命令重复执行）。`can_reuse` 对前台/后台门控一致（仍排除逐命令 `envs`、非 asrt、非 win32）。
+
+**验证（可复现）**：
+- 单测（`ETHOS_SANDBOX_BACKEND=host`，宿主 bash 伪会话）：`tests/test_asrt_session.py` 由 4 条扩到 8 条——门控（后台允许复用）；会话内后台启动的日志/退出码（5）/会话仍可复用；watcher 终止长驻进程树（`killed`、会话存活）与幂等；LocalCommands 端到端（短任务退出码 7 + 日志、两条长驻后台 + 前台命令共用 1 条会话、`kill` 只停目标并记 `STOPPED`、`LocalSandbox.kill` 清理）；台账/Job（`finish` 3、`kill` 记 `STOPPED` 后监控不覆盖、条目摘除）。结果：`test_asrt_session.py` 8 passed（15.6s）；后台/Job/台账/路径相关回归 169 passed（57s）；`test_local_sandbox + test_sandbox_acceptance` 等 77 passed, 1 skipped。
+- 真实 ASRT 冒烟（本机 `srt`，临时 `ETHOS_DATA_DIR`，`LocalSandbox`）：首条后台命令付出会话初始化的 114.1s（含本机 srt 启动/校验）并返回 `pid=31720`、Job `failed exit=7`、日志含 `real-srt-bg`；随后前台 `echo` 仅 **0.3s**；后台 `sleep 60` 启动 0.2s，`sandbox_kill_process` 后 Job `stopped`（共 0.4s）；`LocalSandbox.kill()` 总耗时 115.3s（无残留会话/后台项）。说明真实 srt-sandbox 账户下 watcher 的 `taskkill /T /F` 与 `/proc/$!/winpid` 可用。
+- 边界：① 会话内后台任务与前台命令共享同一条 watcher，前台长命令执行期间提交新后台/终止仍可被 watcher 的 `bg_tick` 轮询处理（0.08s 间隔），但提交调用本身仍需排队等会话锁（与前台命令串行语义一致）；② 宿主被强杀时后台进程最多随 watcher 的 30 分钟 IDLE 清理，仍可能有较长残留窗口；次日启动 `recover` 对无 `rc` 的会话托管记录只报 `suspected`/`unknown`、不盲杀；③ 真实任务 A/B 尚未跑（收益主要是后台启动从 ~65–150s 降到 <1s（会话已热时），对已有长任务墙钟影响取决于后台任务数量）。
+
+### 9.7 首条 shell 冷启动：行为验证并入 ASRT 长驻会话（2026-12-25）
+
+**证据（本机实测，临时 `ETHOS_DATA_DIR` + 真实 `srt`）**：新进程首条命令耗时拆分为 **`resolve()+verify_asrt` 66.3s + 首个 ASRT 会话初始化 56.5s = 122.8s**（同一进程第二个 owner 新策略会话仅 2.6s，说明慢的是「独立探针 srt + 本进程首次策略授权」，不是每会话都要 120s）。`verify_asrt` 本质是另起一个 srt 跑 `echo ethos-sandbox-probe`；而长驻会话启动 watcher 本身就是在真实策略/真实沙箱根内执行 bash 并写 `ready`，是比探针更强的行为验证——两者串行等于首条命令白付两次 srt 冷启动。
+
+**改动**：
+- `isolation/manager.py`：`resolve(*, verify: bool = True)` 支持延后 ASRT 行为验证：`verify=False` 仍执行 `probe_asrt` 与敏感目录 ACL 加固/对账，但不跑 `verify_asrt`，候选进入 `_pending`；`verified_backend()` 只在真正验证/确认后返回 kind；`confirm_asrt_session()` 在真实会话跑通后把 `_pending` 转正（不覆盖已缓存失败，失败后仍需显式 `reset()`）。`plan(..., defer_asrt_verify=False)` 将参数透传给 `resolve(verify=not defer_asrt_verify)`；默认路径行为不变。
+- `isolation/__init__.py`：导出 `confirm_asrt_session` / `verified_backend`。
+- `sandbox/local.py`：`_can_defer_asrt_verify` 仅在「复用开关开 + Win32 + 有 bash + 无逐命令 `envs`」（即本次一定尝试 ASRT 长驻会话）时把 `defer_asrt_verify=True` 传给 `plan`；前台/后台会话跑通（命令返回或后台 `launch_background` 成功）后调用 `confirm_asrt_session()`；若会话启动失败且 `verified_backend() is None`（从未验证过），按 `INIT_FAILED` fail-closed 并记录 refusal，**不**回退到未验证的一次性 srt；只有后端此前已验证过时，会话层失败才允许回退一次性路径（语义不变）。非会话路径（逐命令 `envs`、非 Win32、开关关闭）仍先跑独立 `verify_asrt`。
+- 测试：`tests/test_isolation.py` 新增 2 条（延后验证不调用 `verify_asrt`、pending 复用、会话确认后转正且后续 `resolve()` 不重复验证；pending 后真正验证失败仍缓存失败且 `confirm_asrt_session()` 不能翻案）；`tests/test_asrt_session.py` 新增 1 条 fail-closed（延后验证 + 会话不可用 → 抛 `SandboxUnavailable(INIT_FAILED)`，且 `_spawn` 从未被调用），并在端到端用例断言 `plan` 收到 `defer_asrt_verify=True`。
+
+**验证**：
+- 单测/回归（`ETHOS_SANDBOX_BACKEND=host`）：`test_isolation.py`（含新增 2 条）+ `test_asrt_session.py` 28 passed（16.6s）；`test_isolation + test_isolation_audit + test_asrt_session + test_local_sandbox + test_run_shell_tool + test_background_processes + test_shell_jobs + test_shell_job_tool + test_perf_report` 共 124 passed, 1 skipped（50.2s）。
+- 真实 ASRT 冒烟（临时 `ETHOS_DATA_DIR`，真实 `srt`）：新进程首条前台命令 **60.7s**（改动前同机 122.8s，-50.6%），命令成功且 `verified_backend()=="asrt"`；第二条前台 0.3s；后台 `exit 4` 任务 0.2s 启动并正确回传退出码；会话关闭总耗时 61.7s。
+- 边界：① 延后验证仅在「本次会走长驻会话」的路径生效，逐命令 `envs` 等一次性路径仍先 `verify_asrt`（一次 ~66s）；② 会话启动失败且后端未验证过时不再自动回退一次性 srt（fail-closed；原语义是 verify 先失败，本来也不会执行）；③ 真实任务 A/B 未跑；同机余下固定成本是会话首次初始化（本机 56–61s，冷 ACL 机器可能更高），可在后续评估把长驻会话初始化与首个 LLM 调用重叠预热。
+
+### 9.8 长驻会话预热：与首个 LLM 调用重叠（2026-12-25）
+
+**动机**：9.7 之后首条 shell 剩余的固定成本是 ASRT 会话首次初始化（本机 56–61s，冷 ACL 机器可能更高），它发生在模型发出第一条 shell 工具调用时才阻塞等待。若在 run 一开始就异步起会话，这段初始化可与摘要调用/首个 LLM 调用重叠；首条 shell 若发生在会话就绪之后，等待从 ~60s 降到 <1s；即使第一条 shell 更早，也只等待重叠后的剩余时间。
+
+**改动**：
+- `sandbox/asrt_session.py`：新增 `prewarm_enabled()`——复用开关开、Win32、`ETHOS_ASRT_PREWARM` 未关闭、`ETHOS_SANDBOX_BACKEND` 为 auto/asrt。
+- `sandbox/local.py`：抽出 `_command_env()` 供 `run()` 与预热共用（PATH/UTF-8 一致）；新增 `LocalCommands.prewarm()`：`isolation.plan(..., purpose="prewarm", defer_asrt_verify=True, record_audit=False)` 生成与真实命令同策略的会话键，跑一条 `:` 启动 watcher（不写命令审计/trace，清理 plan 阶段临时脚本），成功 `confirm_asrt_session()` 并 `bump_tool_trace("shell_session_prewarms")`；失败一律 best-effort 返回 False。
+- `isolation/manager.py`：`plan(..., record_audit=True)` 支持预热不落 `record_start`；`resolve(verify=False)`/`confirm_asrt_session` 与 9.7 衔接（预热成功即完成行为验证）。
+- `sandbox/service.py`：`Service.prewarm(user_id, session_id, context)` 在门控通过时 `LocalSandbox.open` 后调用 `commands.prewarm()`（不写 `user_sandboxes`，细节交给首条真实工具调用）。
+- `sandbox/tools.py`：`SandboxToolSet.prewarm` 转发到 service。
+- `internal/tools.py`：`ToolRegistry.prewarm` 遍历支持预热钩子的工具集，best-effort、吞异常；`sandbox_run_command` 被实验开关摘掉时跳过预热。
+- `agentrun/execution.py`：`chat()` 在创建 client 后、`summary_compress`/首个 LLM 调用之前 `_spawn_session_prewarm(...)` 以后台 task 调度（`_PREWARM_TASKS` 持引用防 GC），参数透传 `user_id/session_id/workspace_id/workspace_context`；异常只记 debug，不影响 run。
+- 开关：`ETHOS_ASRT_PREWARM=0/false/off/no` 关闭预热（默认开）。
+
+**验证**：
+- 单测：`test_asrt_session.py` 新增 2 条（真实宿主 bash 会话下 `commands.prewarm()` 先起好会话、首条 `run()` 直接复用同一 session；`_spawn_session_prewarm` 透传参数且吞掉钩子异常）；`test_tool_registry_forwarding.py` 新增 1 条（转发 prewarm 参数；`sandbox_run_command` 被禁用时跳过）。`test_asrt_session + test_tool_registry_forwarding + test_isolation + test_inline_compact` 54 passed（18.3s）；agentrun/沙箱/性能守门相关回归 220 passed, 1 skipped（28.0s）。
+- 真实 ASRT 冒烟（临时 `ETHOS_DATA_DIR`，真实 `srt`）：`commands.prewarm()` 57.2s 返回 True 且 `verified_backend()=="asrt"`；随后首条前台命令仅 **0.3s**（未预热时首条 60.7s）。
+- 边界：① 预热是**尽力而为**：run 若全程不用 shell 会白起一个 srt 会话（空闲 15 分钟/TTL 回收），可用开关按需关闭；② run 提前结束时预热 task 不主动取消（让会话留在池里供下次 run 复用），进程退出由既有 atexit/回收兜底；③ 真实任务 A/B 未跑（预期节省 = min(会话初始化耗时, 首个 LLM/摘要等待时间)）。

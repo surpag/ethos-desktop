@@ -59,7 +59,8 @@ async def export_bundle(
         data = await sandbox.files.read(tmp, format="bytes")
     finally:
         try:
-            await sandbox.commands.run(f"rm -f {tmp}")
+            # 清理命令也要有上限：删除失败只影响临时文件，不能因此挂住整个 push。
+            await sandbox.commands.run(f"rm -f {tmp}", timeout=30)
         except Exception as exc:  # noqa: BLE001 - 清理失败不影响结果
             logger.debug("cleanup bundle temp failed: %s", exc)
 

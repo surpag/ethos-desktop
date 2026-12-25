@@ -16,6 +16,7 @@ import pytest
 from edith_backend.internal.sandbox import job_store, jobs, processes
 from edith_backend.internal.sandbox.local import LocalSandbox
 from edith_backend.internal.sandbox.tools import (
+    DEFAULT_COMMAND_TIMEOUT_MS,
     MAX_COMMAND_TIMEOUT_MS,
     MIN_COMMAND_TIMEOUT_MS,
     SandboxToolSet,
@@ -247,11 +248,64 @@ def test_legacy_entry_also_caps_timeout(monkeypatch) -> None:
     assert result["timeoutClampedToMs"] == MAX_COMMAND_TIMEOUT_MS
 
 
-def test_non_positive_timeout_rejected() -> None:
+@pytest.mark.parametrize("name", ["run_shell", "sandbox_run_command"])
+@pytest.mark.parametrize("bad", [0, -1, "", "abc"])
+def test_invalid_timeout_rejected_in_both_entries(monkeypatch, name, bad) -> None:
+    """非法 `timeoutMs` 在两个入口都必须被拒绝，且不进入执行。
+
+    旧入口曾用 `args.get("timeoutMs") or DEFAULT_COMMAND_TIMEOUT_MS` 兜底：`0` 是
+    falsy，被静默替换成默认值；非整数在 `< 1` 比较时抛 `TypeError`，被工具层归成
+    `retryable=False` 的系统故障并计入熔断。两种都会让"模型传错参数"伪装成"环境挂了"。
+    """
+    probe = _probe_foreground(monkeypatch)
     sandbox = LocalSandbox.open("u1", "s1")
-    result = _call(sandbox, "run_shell", {"command": "echo x", "timeoutMs": 0})
-    assert result["kind"] == "command_error"
-    assert "timeoutMs" in result["error"]
+    result = _call(sandbox, name, {"command": "echo x", "timeoutMs": bad})
+    assert result["kind"] == "command_error", (name, bad)
+    assert result["retryable"] is True, (name, bad)
+    assert "timeoutMs" in result["error"], (name, bad)
+    assert probe.used == [], (name, bad)
+
+
+@pytest.mark.parametrize("name", ["run_shell", "sandbox_run_command"])
+def test_default_timeout_when_omitted(monkeypatch, name) -> None:
+    """省略 `timeoutMs` 时两个入口都落到同一个默认值。"""
+    probe = _probe_foreground(monkeypatch)
+    sandbox = LocalSandbox.open("u1", "s1")
+    _call(sandbox, name, {"command": "echo x"})
+    assert probe.used == [DEFAULT_COMMAND_TIMEOUT_MS]
+
+
+def test_background_reports_ignored_timeout() -> None:
+    """后台任务没有总超时：传了 timeoutMs 必须回报被忽略，不能静默丢弃。"""
+    sandbox = LocalSandbox.open("u1", "s1")
+    result = _call(
+        sandbox, "run_shell",
+        {"command": "echo bg", "runInBackground": True, "timeoutMs": 5_000},
+    )
+    assert result.get("jobId", "").startswith("job_")
+    assert result["timeoutIgnored"] is True
+    assert "timeoutClampedToMs" not in result
+
+
+def test_background_without_timeout_has_no_ignored_flag() -> None:
+    sandbox = LocalSandbox.open("u1", "s1")
+    result = _call(
+        sandbox, "run_shell",
+        {"command": "echo bg", "runInBackground": True},
+    )
+    assert result.get("jobId", "").startswith("job_")
+    assert "timeoutIgnored" not in result
+
+
+def test_empty_command_rejected_in_all_entries() -> None:
+    """三个进程入口对空 command 返回同一形状的结构化错误，不抛 ValueError。"""
+    sandbox = LocalSandbox.open("u1", "s1")
+    for name in ("run_shell", "sandbox_run_command", "sandbox_start_process"):
+        result = _call(sandbox, name, {"command": "  "})
+        assert result["kind"] == "command_error", name
+        assert result["retryable"] is True, name
+        assert "command is required" in result["error"], name
+        assert "args" in result["suggestion"], name
 
 
 def test_run_shell_batch_hint_can_be_disabled_for_ab(monkeypatch) -> None:

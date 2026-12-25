@@ -78,6 +78,15 @@ TOOL_CONTEXT_BUDGET_RATIO = 0.8
 # 因此从 0.4 下调到 0.3，保持「何时该压」的实际触发点不变。
 # 两者分工：0.3 是「该压了」，0.8 是「不能再跑工具了」。
 HISTORY_THRESHOLD_RATIO = 0.3
+# run 内压缩的软触发线（占上下文窗口比例）：与历史摘要共用「0.3 = 该压了」的口径。
+# 只挂在 0.8 硬线上会出现「上下文一路线性涨到窗口边缘、一次都不压」：12-23 云上花房
+# run 224 轮从 2.6 万 token 涨到 30 万，0 次压缩，单 run input 合计 3800 万 token
+# （见 docs/engineering/agent-execution-improvement.md #3）。软线负责平时压，
+# 硬线（0.8）仍是「压不动就收尾」的闸门。
+INLINE_COMPACT_SOFT_RATIO = 0.3
+# 软压缩冷却：距上一次压缩尝试至少经过这么多轮。压缩后最近窗口本身仍然可能超过
+# 软线（比如一个 turn 里塞了很大的工具结果），没有冷却就会每轮都尝试压一次。
+INLINE_COMPACT_COOLDOWN_ROUNDS = 20
 # 压缩时按 turn（而非消息条数）保留最近窗口：一个 turn 从 user 消息开始，
 # 带上其后的 assistant 回复与全部 tool 结果，保证问答与工具调用对不被切断。
 KEEP_RECENT_TOKENS = 6000  # 最近窗口的 token 上限（同时受 KEEP_RECENT_TURNS 限制）
@@ -1064,6 +1073,34 @@ INLINE_COMPACT_SOURCE_CHARS = 40000
 MAX_INLINE_COMPACTS = 3
 
 
+def _inline_compact_trigger(
+    estimated_tokens: int,
+    budget: int,
+    soft_budget: int,
+    *,
+    compacts_done: int,
+    max_compacts: int,
+    round_index: int,
+    last_compact_round: int,
+    cooldown_rounds: int = INLINE_COMPACT_COOLDOWN_ROUNDS,
+) -> str | None:
+    """本轮是否该做 run 内压缩：返回 `"budget"`（硬线）/ `"soft"`（软线）/ None。
+
+    纯函数，便于把触发策略单独测住（哪些条件组合该压、哪些不该压）。
+    - 硬线（`estimated > budget`）：与旧行为完全一致，压不动或次数用尽由调用方收尾；
+    - 软线（`estimated > soft_budget`）：只在硬线以下提前压，受冷却轮数与次数上限约束。
+    """
+    if estimated_tokens > budget:
+        return "budget" if compacts_done < max_compacts else None
+    if (
+        estimated_tokens > soft_budget
+        and compacts_done < max_compacts
+        and round_index - last_compact_round >= cooldown_rounds
+    ):
+        return "soft"
+    return None
+
+
 def _tool_pairs_intact(messages: list[dict[str, Any]]) -> bool:
     """每条 tool 结果都必须能找到它对应的 assistant tool_call。
 
@@ -1095,12 +1132,14 @@ async def _compact_in_memory(
     tracer: Tracer,
     request_id: str,
     plan_block: str = "",
+    trigger: str = "",
 ) -> tuple[list[dict[str, Any]], Tokens | None, bool]:
     """run 内的显式压缩：把中段 turn 折叠成一条摘要 system 消息。
 
     与启动时 `summary_compress` 的分工：
       - 那个压的是**已落库的历史**（跨 run 复用），触发线 0.3；
-      - 这个压的是**本 run 里 messages 的增长**（工具结果不断追加），触发线 0.8。
+      - 这个压的是**本 run 里 messages 的增长**（工具结果不断追加），
+        软触发线同为 0.3（`trigger="soft"`），0.8 硬线兜底（`trigger="budget"`）。
 
     两者都是「整段替换」而不是「单条改写」：替换会让前缀缓存失效一次，
     但代价明确、次数有限、可观测；而逐轮削短旧工具结果是**每轮都失效**，
@@ -1177,6 +1216,8 @@ async def _compact_in_memory(
             "msgs_before": len(messages),
         },
     ) as step:
+        if trigger:
+            step.metadata["trigger"] = trigger
         try:
             response = await client.chat.completions.create(
                 model=definition.api_model,
@@ -1226,6 +1267,44 @@ async def _compact_in_memory(
     )
     tokens = usage_acc.tokens()
     return compacted, (tokens if tokens.total_tokens else None), True
+
+
+#: run 开始预热的后台任务（避免 task 被 GC 提前回收；完成即自行移除）。
+_PREWARM_TASKS: set[asyncio.Task] = set()
+
+
+def _spawn_session_prewarm(
+    tool_executor: object | None,
+    *,
+    user_id: str,
+    session_id: str,
+    workspace_id: str,
+    workspace_context: WorkspaceContext | None,
+) -> None:
+    """在首个 LLM 调用前异步预热沙箱长驻会话（若执行器支持）。
+
+    预热只做性能优化，不阻塞模型请求、不产生用户可见事件；异常全部吞掉并记 debug。
+    """
+    hook = getattr(tool_executor, "prewarm", None)
+    if not callable(hook):
+        return
+
+    async def _run() -> None:
+        try:
+            await hook(
+                user_id=user_id,
+                session_id=session_id,
+                workspace_id=workspace_id,
+                context=workspace_context,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 预热失败不能影响 run
+            logger.debug("session_prewarm_failed", exc_info=True)
+
+    task = asyncio.create_task(_run())
+    _PREWARM_TASKS.add(task)
+    task.add_done_callback(_PREWARM_TASKS.discard)
 
 
 async def chat(
@@ -1307,6 +1386,15 @@ async def chat(
         api_key=configured.api_key,
         base_url=configured.definition.base_url,
         max_retries=2,
+    )
+    # 把首条 shell 的 ASRT 长驻会话初始化挪到模型等待期间（与摘要/首个 LLM 调用重叠）。
+    # 仅当执行器提供 prewarm 钩子（ToolRegistry）且后端/平台门控通过时才会真正启动。
+    _spawn_session_prewarm(
+        tool_executor,
+        user_id=user_id,
+        session_id=session_id,
+        workspace_id=workspace_id_arg,
+        workspace_context=workspace_context,
     )
 
     # 摘要压缩（摘要调用自身的用量也归属本次 run）
@@ -1407,15 +1495,23 @@ async def chat(
         # 计划提醒次数：>0 说明「计划停滞」真的发生过；等于上限说明模型始终没收敛。
         if plan_nudges:
             meta["plan_nudges"] = plan_nudges
+        # run 内压缩次数：软线是否真的生效、还是直到收尾一次都没压过。
+        if inline_compacts:
+            meta["inline_compacts"] = inline_compacts
         return meta
 
     # 收尾时保留"最后一轮"的文本/推理（循环前初始化，避免预算首轮 break 时未定义）
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
+    # 预算在首轮 LLM 调用之前就 break 时，`finish_reason` 还没有被赋值；
+    # 收尾层（_record_completion_evidence）会读它，所以循环前必须有初值。
+    finish_reason: str | None = None
     # 实际使用的模型（首轮沿回退链确定；先给初值，避免异常路径未绑定）
     active_definition: ModelDefinition = configured.definition
     used_model_id = configured.definition.id
     inline_compacts = 0
+    #: 上一次压缩尝试的轮次（软线冷却用）：初值让第 0 轮越线时立刻可触发。
+    last_compact_round = -INLINE_COMPACT_COOLDOWN_ROUNDS
 
     for _round in range(MAX_TOOL_ROUNDS):
         # C1 历史不可变审计：裁剪已在结果诞生时完成，这里只读、不改写历史。
@@ -1437,46 +1533,74 @@ async def chat(
             logger.info(
                 "job_completion_injected round=%d count=%d", _round, len(completed_jobs)
             )
-        # C2 token 预算：接近模型上下文窗口上限时，先做一次**显式压缩**，
-        # 压完仍超才收尾。历史增长的正确处理方式是「整段替换成摘要」，
-        # 不是「逐轮把旧消息削短」——后者每轮都破坏前缀缓存，还篡改了
-        # 模型当时看到的事实。
-        #
-        # 口径：窗口 × 0.8 是 prompt 的可用额度（剩下 20% 留给输出与估误差），
-        # 再扣掉工具 schema。0.8 是**触发策略**而非安全保证——估算本身有误差，
-        # 所以它是「该动手了」的信号，不是「一定不会溢出」的承诺。
+        # C2 token 预算：上下文逼近窗口时先做一次**显式压缩**。两条线：
+        #   - 软线（窗口 × 0.3，`trigger="soft"`）：平时就该压，别放任上下文一路
+        #     线性涨到窗口边缘（12-23 花房 run 涨到 30 万 token 却 0 次压缩）；
+        #   - 硬线（窗口 × 0.8，`trigger="budget"`）：prompt 的可用额度（留 20% 给
+        #     输出与估算误差），压完仍超或压不动才收尾。
+        # 历史增长的正确处理方式是「整段替换成摘要」，不是「逐轮把旧消息削短」——
+        # 后者每轮都破坏前缀缓存，还篡改了模型当时看到的事实。
+        # 0.8 / 0.3 都是**触发策略**而非安全保证——估算本身有误差，所以它们是
+        # 「该动手了」的信号，不是「一定不会溢出 / 一定没丢东西」的承诺。
         budget = max(
             1024,
             int(configured.definition.context_window * TOOL_CONTEXT_BUDGET_RATIO)
             - tools_tokens,
         )
-        if _estimate_tokens(messages) > budget:
-            if inline_compacts < MAX_INLINE_COMPACTS:
-                # 计划是状态不是历史：压掉多少对话都不能压掉它，否则模型会忘记
-                # 自己排到第几步（重新规划 / 重复已完成的工作）。
-                messages, compact_tokens, compacted = await _compact_in_memory(
-                    client,
-                    active_definition,
-                    messages,
-                    budget,
-                    tracer,
-                    request_id,
-                    plan_block=_current_plan_block(plans, user_id, session_id),
-                )
-                if compacted:
-                    inline_compacts += 1
-                    usage_acc.add(compact_tokens)
-            else:
-                compacted = False
-            if not compacted or _estimate_tokens(messages) > budget:
-                end_reason = "context_budget_exhausted"
-                logger.warning(
-                    "context budget exhausted request_id=%s budget=%d compacts=%d",
-                    request_id,
-                    budget,
-                    inline_compacts,
-                )
-                break
+        soft_budget = max(
+            1024,
+            int(configured.definition.context_window * INLINE_COMPACT_SOFT_RATIO)
+            - tools_tokens,
+        )
+        estimated_tokens = _estimate_tokens(messages)
+        trigger = _inline_compact_trigger(
+            estimated_tokens,
+            budget,
+            soft_budget,
+            compacts_done=inline_compacts,
+            max_compacts=MAX_INLINE_COMPACTS,
+            round_index=_round,
+            last_compact_round=last_compact_round,
+        )
+        compacted = False
+        if trigger is not None:
+            # 计划是状态不是历史：压掉多少对话都不能压掉它，否则模型会忘记
+            # 自己排到第几步（重新规划 / 重复已完成的工作）。
+            messages, compact_tokens, compacted = await _compact_in_memory(
+                client,
+                active_definition,
+                messages,
+                budget,
+                tracer,
+                request_id,
+                plan_block=_current_plan_block(plans, user_id, session_id),
+                trigger=trigger,
+            )
+            # 无论成败都推进冷却起点：失败时若每轮重试，摘要调用会变成新的成本黑洞。
+            last_compact_round = _round
+            if compacted:
+                inline_compacts += 1
+                usage_acc.add(compact_tokens)
+            logger.info(
+                "inline_compact trigger=%s round=%d tokens_before=%d "
+                "tokens_after=%d compacts=%d",
+                trigger,
+                _round,
+                estimated_tokens,
+                _estimate_tokens(messages),
+                inline_compacts,
+            )
+        if estimated_tokens > budget and (
+            not compacted or _estimate_tokens(messages) > budget
+        ):
+            end_reason = "context_budget_exhausted"
+            logger.warning(
+                "context budget exhausted request_id=%s budget=%d compacts=%d",
+                request_id,
+                budget,
+                inline_compacts,
+            )
+            break
         # C3 计划心跳：连续多轮没碰计划就在**末尾**追加一条提醒。
         #
         # 为什么追加而不是每轮常驻：常驻计划消息会让每轮的请求前缀都不同，

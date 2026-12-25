@@ -18,6 +18,7 @@ from ..workspace.context import WorkspaceContext
 from ..workspace.store import WorkspaceStore
 from ..workspace.volume_backend import LocalLookup, LocalLookupKind
 from ..workspace.volume_service import WorkspaceVolumeService
+from . import asrt_session
 from .local import LocalSandbox
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,35 @@ class Service:
                 return LocalLookup(LocalLookupKind.SANDBOX)
         backend = self._workspace_volumes.backend
         return backend.lookup_workspace_path(relative)
+
+    async def prewarm(
+        self,
+        user_id: str,
+        session_id: str,
+        context: WorkspaceContext | None = None,
+    ) -> bool:
+        """run 开始时预热本会话的 ASRT 长驻会话（best-effort，不写 user_sandboxes）。
+
+        与真实工具调用共用 `LocalSandbox.open` 与命令环境，所以预热出的会话键
+        （owner/策略指纹/settings/shell）与首条真正 shell 一致；预热失败静默返回
+        False，后续首条命令仍走正常 fail-closed 路径。
+        """
+        if not asrt_session.prewarm_enabled():
+            return False
+        user_id, session_id = user_id.strip(), session_id.strip()
+        if not user_id or not session_id:
+            return False
+        try:
+            sandbox = LocalSandbox.open(user_id, session_id, context=context)
+            return await sandbox.commands.prewarm()
+        except Exception as exc:  # noqa: BLE001 - 预热失败不能影响 run
+            logger.debug(
+                "sandbox_prewarm_failed user=%s session=%s error=%s",
+                user_id,
+                session_id,
+                exc,
+            )
+            return False
 
     async def workspace(
         self,

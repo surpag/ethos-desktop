@@ -200,7 +200,7 @@ class Job:
    - `run_in_background=true` → 复用 `_op_sandbox_start_process` + Job 创建，返回 `job_id`（同时保留 `pid/log_path` 兼容）。
 2. `sandbox_run_command` / `sandbox_start_process` 保留为薄别名，工具描述里标注 "deprecated, use run_shell"。下线要等会话历史里不再出现旧名字（可用 trace 统计旧名调用量决定）。
 3. **`git` 拦截逻辑抽成 `_reject_git_program(command)`**，两个入口共用；同时在结果里保留原有 `retryable=True` 语义。
-4. 补 `timeout_ms` 上限：建议 30 分钟（与 Cyrene 对齐），超限直接 `invalid_arguments`，不进入执行。
+4. `timeoutMs` 默认 3 分钟、下限 90 秒、上限 30 分钟（与 Cyrene 对齐）：**越界钳制到边界并在响应里回报 `timeoutClampedToMs`**（不拒绝——模型凭直觉传的小值抬到下限即可，直接报错只会多烧一轮）；**非正数与非整数**直接 `command_error`，不进入执行。新旧入口共用同一份解析逻辑。
 
 ### 测试（`tests/test_run_shell_tool.py`）
 

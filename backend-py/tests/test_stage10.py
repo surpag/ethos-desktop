@@ -360,9 +360,11 @@ def test_read_file_slice_small_vs_large() -> None:
     class FakeCommands:
         def __init__(self) -> None:
             self.calls: list[str] = []
+            self.timeouts: list[float | None] = []
 
-        async def run(self, cmd: str):
+        async def run(self, cmd: str, **kwargs):  # noqa: ANN003
             self.calls.append(cmd)
+            self.timeouts.append(kwargs.get("timeout"))
             if cmd.startswith("wc"):
                 return SimpleNamespace(stdout="1000\n")
             return SimpleNamespace(
@@ -387,6 +389,8 @@ def test_read_file_slice_small_vs_large() -> None:
         assert end == 20
         assert any("wc -l" in c for c in cmds.calls)
         assert any("sed -n" in c for c in cmds.calls)
+        # 内部探测命令也必须带超时上限（不传就是无限等待）
+        assert cmds.timeouts and all(t == 30.0 for t in cmds.timeouts)
 
     asyncio.run(run())
 

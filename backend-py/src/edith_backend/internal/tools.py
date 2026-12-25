@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -305,6 +306,38 @@ class ToolRegistry:
     @property
     def disabled(self) -> set[str]:
         return set(self._disabled)
+
+    async def prewarm(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        workspace_id: str = "",
+        context=None,
+    ) -> None:
+        """run 开始时预热可预热工具集（目前只有 Sandbox 的 ASRT 长驻会话）。
+
+        由 `execution.chat` 在首个 LLM 调用之前以后台任务调度：把首条 shell 的
+        会话初始化与模型等待重叠。**best-effort**：单个工具集失败只记 debug，
+        不能影响 run；被实验开关摘掉 shell 工具时不做无意义预热。
+        """
+        if "sandbox_run_command" in self._disabled:
+            return
+        for tool_set in self._tool_sets:
+            hook = getattr(tool_set, "prewarm", None)
+            if not callable(hook):
+                continue
+            try:
+                await hook(
+                    user_id=user_id,
+                    session_id=session_id,
+                    workspace_id=workspace_id,
+                    context=context,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - 预热失败不能影响 run
+                logger.debug("tool_set_prewarm_failed", exc_info=True)
 
     def tool_definitions(self) -> list[dict]:
         return [

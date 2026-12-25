@@ -158,6 +158,38 @@ def test_registry_forwards_request_id_to_tool_set() -> None:
     assert recorder.seen == [{"tool_call_id": "call-1", "request_id": "req-9"}]
 
 
+def test_registry_forwards_prewarm_and_respects_shell_disabled() -> None:
+    """预热钩子必须转发到工具集；摘掉 shell 工具时不做无意义预热。"""
+    calls: list[dict] = []
+
+    class _PrewarmRecorder(_Recorder):
+        async def prewarm(self, *, user_id, session_id, workspace_id="", context=None):
+            calls.append(
+                {
+                    "user_id": user_id,
+                    "session_id": session_id,
+                    "workspace_id": workspace_id,
+                    "context": context,
+                }
+            )
+
+    async def body() -> None:
+        recorder = _PrewarmRecorder()
+        await ToolRegistry([recorder]).prewarm(
+            user_id="u", session_id="s", workspace_id="w", context=None
+        )
+        assert calls == [
+            {"user_id": "u", "session_id": "s", "workspace_id": "w", "context": None}
+        ]
+        skipped = _PrewarmRecorder()
+        await ToolRegistry(
+            [skipped], disabled={"sandbox_run_command"}
+        ).prewarm(user_id="u2", session_id="s2")
+        assert len(calls) == 1
+
+    asyncio.run(body())
+
+
 def test_registry_unknown_tool_still_classified_as_business_error() -> None:
     """加了透传参数之后，「未知工具」的错误分类不能被带坏（仍不计熔断）。"""
 

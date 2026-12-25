@@ -20,7 +20,7 @@ import pytest
 
 from edith_backend.internal.permissions import catalog
 from edith_backend.internal.permissions.types import Capability
-from edith_backend.internal.sandbox import job_store, jobs, processes
+from edith_backend.internal.sandbox import job_store, jobs, processes, tools as sandbox_tools
 from edith_backend.internal.sandbox.local import LocalSandbox
 from edith_backend.internal.sandbox.tools import SandboxToolSet
 from process_helpers import cleanup_detached
@@ -295,3 +295,46 @@ def test_capabilities_split_by_action() -> None:
         Capability.EXEC,
         Capability.EXTERNAL,
     }
+
+
+def test_wait_rejects_invalid_wait_ms() -> None:
+    """非法 waitMs 与 timeoutMs 同一条规则：明确报错、不进入等待，不静默替换。"""
+
+    async def body() -> None:
+        sandbox = LocalSandbox.open("u1", "s1")
+        started = await _start(sandbox)
+        for bad in (-1, "abc", ""):
+            result = await _job_call(
+                sandbox,
+                {"action": "wait", "jobId": started["jobId"], "waitMs": bad},
+            )
+            assert result["kind"] == "command_error", bad
+            assert result["retryable"] is True, bad
+            assert "waitMs" in result["error"], bad
+        # 报错的任务状态不受影响（等待根本没开始）
+        status = await _job_call(sandbox, {"action": "status", "jobId": started["jobId"]})
+        assert status["status"] == jobs.JobStatus.RUNNING
+
+    asyncio.run(body())
+
+
+def test_wait_over_max_is_clamped_and_reported(monkeypatch) -> None:
+    """超过上限钳到上限并在返回里回报实际值；0 仍合法且不回报钳制。"""
+    monkeypatch.setattr(sandbox_tools, "MAX_JOB_WAIT_MS", 100)
+
+    async def body() -> None:
+        sandbox = LocalSandbox.open("u1", "s1")
+        started = await _start(sandbox)
+        result = await _job_call(
+            sandbox, {"action": "wait", "jobId": started["jobId"], "waitMs": 60_000}
+        )
+        assert result["waitClampedToMs"] == 100
+        assert result["waitedMs"] < 5_000
+
+        immediate = await _job_call(
+            sandbox, {"action": "wait", "jobId": started["jobId"], "waitMs": 0}
+        )
+        assert "waitClampedToMs" not in immediate
+        assert immediate["waitedMs"] < 100
+
+    asyncio.run(body())

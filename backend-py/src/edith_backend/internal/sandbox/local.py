@@ -1429,6 +1429,40 @@ class LocalFiles:
 ASRT_STARTUP_GRACE_S = 180.0
 
 
+def _can_defer_asrt_verify(
+    *, envs: dict[str, str] | None, background: bool
+) -> bool:
+    """是否可把 ASRT 行为验证并入长驻会话启动（省一次独立探针冷启动）。
+
+    条件与 `asrt_session.can_reuse` 的前置部分对齐：复用开关开、Win32、有 POSIX
+    shell、无逐命令 envs；此时本次命令一定会尝试 ASRT 长驻会话——会话真的跑通
+    （watcher 就绪）就是比探针 echo 更强的行为验证。其余路径（逐命令 envs 一次性、
+    非 Win32、复用关闭）仍先做独立 `verify_asrt`。`background` 保留语义说明：
+    前台/后台都会尝试会话，门控一致。
+    """
+    return (
+        asrt_session.session_reuse_enabled()
+        and sys.platform == "win32"
+        and POSIX_SHELL is not None
+        and not envs
+    )
+
+
+def _command_env(envs: dict[str, str] | None = None) -> dict[str, str]:
+    """命令/会话统一的受控环境（PATH 固定、UTF-8）。后台会话预热与真实执行共用。"""
+    env = {**os.environ}
+    # PATH 必须确定：继承到的 PATH 依赖"应用从哪启动"，双击启动就没有 Git 工具。
+    env["PATH"] = _shell_path()
+    if envs:
+        env.update({str(k): str(v) for k, v in envs.items()})
+    # 子进程一律 UTF-8：Windows 默认用 GBK 输出中文，会让工具结果变乱码。
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    env.setdefault("LANG", "C.UTF-8")
+    env.setdefault("LC_ALL", "C.UTF-8")
+    return env
+
+
 def _effective_timeout(timeout: float | None, backend: str) -> float | None:
     """前台等待时长 = 调用方给的命令预算 + ASRT 启动宽限。"""
     if timeout is None:
@@ -1444,6 +1478,95 @@ class LocalCommands:
     def __init__(self, sandbox: LocalSandbox) -> None:
         self._sb = sandbox
 
+    async def prewarm(self) -> bool:
+        """run 开始时预热 ASRT 长驻会话（与首个 LLM 调用/摘要重叠）。
+
+        只起会话并跑一条 `:`（不产生命令 trace / 审计起止记录），目的是把首条
+        shell 的 ~30–120s 会话初始化挪到模型等待期间。失败一律静默（best-effort）：
+        真正的首条命令仍会走正常 fail-closed 路径。门控：复用开关开、Win32、
+        有 bash、后端配置是 asrt/auto、预热开关未关、且非逐命令 envs 的普通会话。
+        """
+        if not asrt_session.prewarm_enabled():
+            return False
+        if POSIX_SHELL is None:
+            return False
+        env = _command_env()
+        plan_ = None
+        try:
+            plan_ = isolation.plan(
+                sandbox_root=self._sb.root,
+                cwd=self._sb.root,
+                command=":",
+                env=env,
+                shell_exe=POSIX_SHELL,
+                bound_root=self._sb.bound_workspace_root(),
+                session_id=self._sb._session_id,
+                workspace_id=(
+                    self._sb.workspace_context.workspace_id
+                    if self._sb.workspace_context
+                    else ""
+                ),
+                purpose="prewarm",
+                defer_asrt_verify=True,
+                record_audit=False,
+            )
+            settings_path = getattr(plan_, "settings_path", "")
+            if not asrt_session.can_reuse(
+                backend=plan_.backend,
+                settings_path=settings_path,
+                background=False,
+                envs=None,
+                shell_exe=POSIX_SHELL,
+            ):
+                return False
+            assert POSIX_SHELL is not None
+            argv = plan_.argv
+            shell_exe = POSIX_SHELL
+            result = await asrt_session.run_session_command(
+                owner=self._sb._process_owner,
+                sandbox_root=self._sb.root,
+                policy_digest=plan_.policy_digest,
+                policy_version=plan_.policy_version,
+                settings_path=settings_path,
+                shell_exe=shell_exe,
+                env=env,
+                work_dir_bash=self._shell_path_of(self._sb.root),
+                argv_for_script=lambda script: asrt_backend.build_argv(
+                    srt_exe=argv[0],
+                    settings_path=Path(settings_path),
+                    shell_exe=shell_exe,
+                    command=":",
+                    script=script,
+                ),
+                command=":",
+                timeout=30.0,
+                startup_grace=ASRT_STARTUP_GRACE_S,
+                spawn_kwargs=self._spawn_kwargs(),
+            )
+        except (isolation.SandboxUnavailable, asrt_session.AsrtSessionUnavailable,
+                asrt_session.AsrtSessionDied) as exc:
+            logger.info("asrt_session_prewarm_failed detail=%s", exc)
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 预热是尽力而为，不能影响 run
+            logger.debug("asrt_session_prewarm_error", exc_info=True)
+            return False
+        finally:
+            # 预热的 plan 不产生 audit 记录，plan 阶段写的命令脚本也不会被 finish 清理；
+            # 会话路径不使用它（watcher 自己写 payload），这里直接删掉避免残留。
+            script_path = getattr(plan_, "script_path", "") if plan_ is not None else ""
+            if script_path:
+                try:
+                    Path(script_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if result.exit_code == 0:
+            isolation.confirm_asrt_session()
+            bump_tool_trace("shell_session_prewarms")
+            return True
+        return False
+
     async def run(
         self,
         cmd: str,
@@ -1456,18 +1579,12 @@ class LocalCommands:
         work_dir = self._sb.resolve(cwd or WORKSPACE.work_path())
         work_dir.mkdir(parents=True, exist_ok=True)
 
-        env = {**os.environ}
-        # PATH 必须确定：继承到的 PATH 依赖"应用从哪启动"，双击启动就没有 Git 工具。
-        env["PATH"] = _shell_path()
-        if envs:
-            env.update({str(k): str(v) for k, v in envs.items()})
-        # 子进程一律 UTF-8：Windows 默认用 GBK 输出中文，会让工具结果变乱码。
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUTF8"] = "1"
-        env.setdefault("LANG", "C.UTF-8")
-        env.setdefault("LC_ALL", "C.UTF-8")
+        env = _command_env(envs)
 
         command = self._translate(cmd)
+        defer_asrt_verify = _can_defer_asrt_verify(
+            envs=envs, background=background
+        )
 
         # **唯一执行入口**：argv 与 env 由隔离层生成（见 internal/isolation）。
         # 后端不可用时这里抛 `SandboxUnavailable`——**不捕获、不回落**，进程根本
@@ -1486,6 +1603,8 @@ class LocalCommands:
                 background=background,
                 session_id=self._sb._session_id,
                 workspace_id=(self._sb.workspace_context.workspace_id if self._sb.workspace_context else ""),
+                # 首条会话命令把 verify_asrt 并入会话启动，避免先起一次探针 srt
+                defer_asrt_verify=defer_asrt_verify,
             )
         except isolation.SandboxUnavailable as exc:
             # 拒绝也要留痕：安全事件的价值在于"事后能查到何时被拒、为什么"。
@@ -1529,6 +1648,70 @@ class LocalCommands:
 
         if background:
             log_path = self.background_log_path()
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            settings_path = getattr(exec_plan, "settings_path", "")
+            session_bg: asrt_session.SessionBackground | None = None
+            if asrt_session.can_reuse(
+                backend=exec_plan.backend,
+                settings_path=settings_path,
+                background=True,
+                envs=envs,
+                shell_exe=POSIX_SHELL,
+            ):
+                assert POSIX_SHELL is not None
+                try:
+                    session_bg = await asrt_session.run_session_background(
+                        owner=self._sb._process_owner,
+                        sandbox_root=self._sb.root,
+                        policy_digest=exec_plan.policy_digest,
+                        policy_version=exec_plan.policy_version,
+                        settings_path=settings_path,
+                        shell_exe=POSIX_SHELL,
+                        env=env,
+                        work_dir_bash=self._shell_path_of(work_dir),
+                        log_bash=self._shell_path_of(log_path),
+                        argv_for_script=lambda script: asrt_backend.build_argv(
+                            srt_exe=argv[0],
+                            settings_path=Path(settings_path),
+                            shell_exe=POSIX_SHELL,
+                            command=command,
+                            script=script,
+                        ),
+                        command=command,
+                        startup_grace=ASRT_STARTUP_GRACE_S,
+                        spawn_kwargs=self._spawn_kwargs(),
+                    )
+                except asrt_session.AsrtSessionUnavailable as exc:
+                    if defer_asrt_verify and isolation.verified_backend() is None:
+                        # 延后验证的首条命令：会话起不来本身即行为验证失败（fail-closed），
+                        # 不能回退到未验证的一次性 srt。
+                        raise await self._refuse_unverified_asrt(
+                            exc, command=command, finish=_finish
+                        ) from exc
+                    # 会话还没起来、后台命令尚未提交：回退一次性 srt（仍是隔离执行）
+                    logger.warning("asrt_session_bg_fallback detail=%s", exc)
+                    session_bg = None
+                except asyncio.CancelledError:
+                    await _finish(130, "canceled")
+                    raise
+                except asrt_session.AsrtSessionDied as exc:
+                    # 会话已就绪后才可能走到这里：沙箱内 watcher 跑通过，补记验证状态
+                    isolation.confirm_asrt_session()
+                    await _finish(1, "failed")
+                    # 会话已就绪后启动失败：可能已经产生副作用，不再自动回退
+                    # 一次性 srt，避免同一条后台命令被执行两次。
+                    raise RuntimeError(f"后台进程在隔离会话中启动失败: {exc}") from exc
+            if session_bg is not None:
+                isolation.confirm_asrt_session()
+                return await self._start_session_background(
+                    session_bg,
+                    cmd=cmd,
+                    work_dir=work_dir,
+                    log_path=log_path,
+                    started=started,
+                    exec_plan=exec_plan,
+                    finish=_finish,
+                )
             proc = await self._spawn(argv, work_dir, env, log_path=log_path)
             assert proc.pid is not None
             # 登记到**模块级台账**：下一次工具调用是新实例，只有台账能看见它。
@@ -1621,13 +1804,22 @@ class LocalCommands:
                     spawn_kwargs=self._spawn_kwargs(),
                 )
             except asrt_session.AsrtSessionUnavailable as exc:
-                # 会话层起不来：回退一次性 srt（仍是隔离执行，只是重新付一次启动成本）
+                if defer_asrt_verify and isolation.verified_backend() is None:
+                    # 延后验证的首条命令：会话起不来即行为验证失败（fail-closed），
+                    # 不回退未验证的一次性 srt。
+                    raise await self._refuse_unverified_asrt(
+                        exc, command=command, finish=_finish
+                    ) from exc
+                # 后端此前已验证过、会话层起不来：回退一次性 srt（仍是隔离执行，
+                # 只是重新付一次启动成本）
                 logger.warning("asrt_session_fallback detail=%s", exc)
                 session_outcome = None
             except asyncio.CancelledError:
                 await _finish(130, "canceled")
                 raise
             if session_outcome is not None:
+                # 会话内命令已返回（无论命令退出码/超时）：sandbox 真实跑通了
+                isolation.confirm_asrt_session()
                 if session_outcome.timed_out:
                     await _finish(124, "timeout")
                     stderr = f"命令超时（{timeout} 秒）已被终止: {cmd}"
@@ -1664,6 +1856,105 @@ class LocalCommands:
             stdout=self._normalize(_decode_output(out or b"")),
             stderr=self._normalize(_decode_output(err or b"")),
             exit_code=proc.returncode or 0,
+        )
+
+    async def _refuse_unverified_asrt(
+        self,
+        exc: Exception,
+        *,
+        command: str,
+        finish: Any,
+    ) -> isolation.SandboxUnavailable:
+        """延后行为验证后会话起不来：按启动失败 fail-closed（不回退未验证路径）。"""
+        refusal = isolation.SandboxUnavailable(
+            f"隔离会话初始化失败（未能完成 ASRT 行为验证）：{exc}",
+            reason=isolation.SandboxUnavailable.INIT_FAILED,
+        )
+        await finish(1, "failed")
+        await isolation.record_refusal(
+            refusal,
+            command=command,
+            session_id=self._sb._session_id,
+            workspace_id=(
+                self._sb.workspace_context.workspace_id
+                if self._sb.workspace_context
+                else ""
+            ),
+        )
+        return refusal
+
+    async def _start_session_background(
+        self,
+        handle: asrt_session.SessionBackground,
+        *,
+        cmd: str,
+        work_dir: Path,
+        log_path: Path,
+        started: float,
+        exec_plan: Any,
+        finish: Any,
+    ) -> LocalCommandInfo:
+        """登记并托管一条在 ASRT 长驻会话内启动的后台任务（#12 遗留）。
+
+        台账条目标记为 `asrt-session`：pid 是沙箱内 Windows PID，不能走宿主原生的
+        `_inspect`/`terminate_verified`；存活与退出码看会话写的 rc 文件，终止通过
+        任务目录里的 `kill` 文件交给会话 watcher（见 `processes.py`）。
+        """
+        pid = handle.pid
+        cwd_virtual = self._sb.virtual(work_dir)
+        log_virtual = self._sb.virtual(log_path)
+        try:
+            process_registry.register_session(
+                self._sb._process_owner,
+                pid=pid,
+                cmd=cmd,
+                cwd=cwd_virtual,
+                exit_path=str(handle.rc_path),
+            )
+        except process_registry.PersistenceFailed as exc:
+            # 登记失败不能当作启动成功：请求会话终止刚提交的后台任务并如实报错。
+            killed, detail = process_registry.rollback(exc.entry)
+            exc.terminated = killed
+            exc.rollback_detail = detail
+            if not killed:
+                process_registry.record_rollback_failure(
+                    exc.entry, exc.owner, detail=detail
+                )
+            await finish(1, "failed", pid)
+            raise
+
+        job = job_registry.create(
+            self._sb._process_owner,
+            pid=pid,
+            cmd=cmd,
+            cwd=cwd_virtual,
+            log_path=log_virtual,
+        )
+
+        def _on_exit(exit_code: int | None) -> None:
+            job_registry.finish(job.job_id, exit_code)
+            isolation.finish(
+                exec_plan,
+                exit_code=exit_code if exit_code is not None else 0,
+                duration_ms=(time.monotonic() - started) * 1000,
+                outcome="exited",
+            )
+
+        process_registry.reap_session(
+            self._sb._process_owner,
+            pid,
+            str(handle.rc_path),
+            _on_exit,
+            session_dir=handle.session_dir,
+        )
+        # 会话路径不使用 exec_plan 的命令脚本（命令在会话内由 payload 执行），
+        # 这里 `keep_script=False` 顺手清掉 plan 阶段写出的临时脚本。
+        await finish(0, "started", pid)
+        return LocalCommandInfo(
+            pid=pid,
+            cmd=cmd,
+            cwd=cwd_virtual,
+            log_path=log_virtual,
         )
 
     def _normalize(self, text: str) -> str:

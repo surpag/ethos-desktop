@@ -93,6 +93,20 @@ def _guide(action: str) -> str:
     return action + "\n\n" + WORKSPACE.tool_guide()
 
 
+def _missing_command_error() -> dict:
+    """空 `command` 的统一拒绝：三个进程入口同一形状，不走 ValueError 兜底。
+
+    抛 `ValueError` 会被 `tool_error_result` 套上"沙箱路径必须以 skills/..."的通用
+    建议，与真正的原因（没写 command）对不上；模型会按路径建议改一个根本无关的参数。
+    """
+    return {
+        "error": "command is required",
+        "kind": COMMAND_ERROR,
+        "retryable": True,
+        "suggestion": "command 写程序名（如 npm），参数放进 args 数组。",
+    }
+
+
 def _join_argv(command: str, argv: list[str] | None) -> str:
     """把程序名与参数数组合并成完整命令行。
 
@@ -103,6 +117,59 @@ def _join_argv(command: str, argv: list[str] | None) -> str:
     if not argv:
         return command
     return " ".join([command, *(shlex.quote(str(a)) for a in argv)])
+
+
+def _parse_command_timeout_ms(args: dict) -> tuple[int, dict | None]:
+    """解析并校验 `timeoutMs`，前台两个入口共用同一份实现。
+
+    返回 `(requested_ms, error_response)`：校验通过时 `requested_ms` 是模型请求的
+    超时（尚未钳制），`error_response` 为 `None`；非法时 `error_response` 是可以
+    直接返回给模型的结构化 `command_error`，调用方必须立即返回它。
+
+    不用 `args.get("timeoutMs") or DEFAULT_COMMAND_TIMEOUT_MS` 兜底：`0` 是 falsy，
+    会被静默替换成默认值；非整数在 `< 1` 比较时抛 `TypeError`，被工具层归成
+    `retryable=False` 的系统故障并计入熔断。模型明确写的非法值必须让它看见。
+    """
+    raw = args.get("timeoutMs")
+    if raw is None:
+        return DEFAULT_COMMAND_TIMEOUT_MS, None
+    try:
+        timeout = int(raw)
+    except (TypeError, ValueError):
+        timeout = 0
+    if timeout < 1:
+        return 0, {
+            "error": "timeoutMs must be positive",
+            "kind": COMMAND_ERROR,
+            "retryable": True,
+            "suggestion": f"省略则默认 {DEFAULT_COMMAND_TIMEOUT_MS}ms，上限 {MAX_COMMAND_TIMEOUT_MS}ms。",
+        }
+    return timeout, None
+
+
+def _parse_wait_ms(args: dict) -> tuple[int, dict | None]:
+    """解析并校验 `shell_job(wait)` 的 `waitMs`，与 `timeoutMs` 同一口径。
+
+    省略或 0 = 不等待（立即返回当前状态）；非整数 / 负数 → 结构化 `command_error`，
+    不进入等待；超过上限由调用方钳制并回报 `waitClampedToMs`。
+    """
+    raw = args.get("waitMs")
+    if raw is None:
+        raw = args.get("wait_ms")
+    if raw is None:
+        return 0, None
+    try:
+        wait_ms = int(raw)
+    except (TypeError, ValueError):
+        wait_ms = -1
+    if wait_ms < 0:
+        return 0, {
+            "error": "waitMs must be a non-negative integer",
+            "kind": COMMAND_ERROR,
+            "retryable": True,
+            "suggestion": f"省略或 0 立即返回当前状态；上限 {MAX_JOB_WAIT_MS}ms。",
+        }
+    return wait_ms, None
 
 
 def _command_cwd(workspace_id: str) -> str:
@@ -556,12 +623,14 @@ async def _read_file_slice(
         return all_lines[start_line - 1 : end], total, end
 
     quoted = shlex.quote(file_path)
-    wc = await sandbox.commands.run(f"wc -l < {quoted}")
+    # 内部探测命令同样要有超时上限：不传 timeout 等于 `wait_for(..., None)`，一旦卡住
+    # 就会占着这次工具调用直到外层放弃（ASRT 启动宽限由 local.py 另行叠加）。
+    wc = await sandbox.commands.run(f"wc -l < {quoted}", timeout=30.0)
     total = int((wc.stdout or "0").strip() or "0")
     if start_line > total:
         return [], total, total
     end = min(start_line + limit - 1, total)
-    sed = await sandbox.commands.run(f"sed -n '{start_line},{end}p' {quoted}")
+    sed = await sandbox.commands.run(f"sed -n '{start_line},{end}p' {quoted}", timeout=30.0)
     return (sed.stdout or "").splitlines(), total, end
 
 
@@ -587,6 +656,17 @@ class SandboxToolSet:
         # 只读：远端分支列表 + 默认分支。让模型推送前能看清远端真相，
         # 而不是凭「本地分支叫什么」猜目标分支（真实事故）。
         self._remote_info = remote_info
+
+    async def prewarm(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        workspace_id: str = "",
+        context=None,
+    ) -> None:
+        """run 开始时的沙箱会话预热入口（由 ToolRegistry 转发，best-effort）。"""
+        await self._service.prewarm(user_id, session_id, context=context)
 
     async def _resolve_git_identity(self, user_id: str) -> tuple[str, str]:
         """解析提交身份：用户设置优先，失败回退平台默认（不阻塞 git 调用）。"""
@@ -696,6 +776,8 @@ class SandboxToolSet:
                                                 f"，默认 {DEFAULT_COMMAND_TIMEOUT_MS}，"
                                                 f"下限 {MIN_COMMAND_TIMEOUT_MS}，"
                                                 f"上限 {MAX_COMMAND_TIMEOUT_MS}。"
+                                                "**仅前台生效**：runInBackground=true 时后台任务"
+                                                "没有总超时，传了也会被忽略（停止请用 shell_job(stop)）。"
                                                 "Windows/ASRT 每次执行前要先初始化隔离层"
                                                 "（约 1–2 分钟），启动宽限由运行时单独叠加"}},
                   ["command"]),
@@ -710,7 +792,11 @@ class SandboxToolSet:
                   {"command": {"type": "string", "description": "Program to execute"},
                    "args": {"type": "array", "items": {"type": "string"}},
                    "envs": {"type": "object", "additionalProperties": {"type": "string"}},
-                   "timeoutMs": {"type": "integer"}}, ["command"]),
+                   "timeoutMs": {"type": "integer",
+                                 "description": f"前台命令本身的超时（不含 Windows 隔离层启动开销）"
+                                                f"，默认 {DEFAULT_COMMAND_TIMEOUT_MS}，"
+                                                f"下限 {MIN_COMMAND_TIMEOUT_MS}，"
+                                                f"上限 {MAX_COMMAND_TIMEOUT_MS}。"}}, ["command"]),
             _tool("sandbox_start_process", _guide(
                       "在当前工作区目录中启动长期进程（没有工作区的对话则在 work/ 启动）。"
                       "**推荐改用 run_shell(runInBackground=true)**（同一实现，返回同样的 jobId）。"
@@ -737,7 +823,8 @@ class SandboxToolSet:
                    "jobId": {"type": "string",
                              "description": "start_process 返回的 jobId（list 之外必填）"},
                    "waitMs": {"type": "integer",
-                              "description": f"wait 的最长等待毫秒，上限 {MAX_JOB_WAIT_MS}"},
+                              "description": f"wait 的最长等待毫秒（非负整数，省略或 0 立即返回；"
+                                             f"超上限钳到 {MAX_JOB_WAIT_MS} 并以 waitClampedToMs 回报）"},
                    "offset": {"type": "integer",
                               "description": "logs 的字节游标；省略则读尾部"},
                    "maxBytes": {"type": "integer",
@@ -1394,16 +1481,16 @@ class SandboxToolSet:
     ) -> dict:
         command = (args.get("command") or "").strip()
         if not command:
-            raise ValueError("command is required")
+            return _missing_command_error()
         blocked = _reject_git_program(command) or reject_global_process_kill(
             _join_argv(command, args.get("args"))
         )
         if blocked:
             return blocked
-        timeout = args.get("timeoutMs") or DEFAULT_COMMAND_TIMEOUT_MS
-        if timeout < 1:
-            raise ValueError("command timeout must be positive")
-        requested_timeout = timeout
+        requested_timeout, timeout_error = _parse_command_timeout_ms(args)
+        if timeout_error is not None:
+            return timeout_error
+        timeout = requested_timeout
         if timeout < MIN_COMMAND_TIMEOUT_MS:
             # 见 MIN_COMMAND_TIMEOUT_MS：沙箱初始化是环境成本，不是命令成本。
             timeout = MIN_COMMAND_TIMEOUT_MS
@@ -1535,12 +1622,7 @@ class SandboxToolSet:
         """
         command = (args.get("command") or "").strip()
         if not command:
-            return {
-                "error": "command is required",
-                "kind": COMMAND_ERROR,
-                "retryable": True,
-                "suggestion": "command 写程序名（如 npm），参数放进 args 数组。",
-            }
+            return _missing_command_error()
         blocked = _reject_git_program(command) or reject_global_process_kill(
             _join_argv(command, args.get("args"))
         )
@@ -1556,39 +1638,30 @@ class SandboxToolSet:
                 "suggestion": "cwd 省略即工作区根；只填工作区内的相对路径，不要用 .. 上溯。",
             }
 
-        raw_timeout = args.get("timeoutMs")
-        if raw_timeout is None:
-            timeout = DEFAULT_COMMAND_TIMEOUT_MS
-        else:
-            # 不用 `or` 兜底：`0` 会被当成"没传"，于是悄悄变成 60s 默认值——
-            # 用户明确写的非法值必须被拒绝，而不是被静默替换。
-            try:
-                timeout = int(raw_timeout)
-            except (TypeError, ValueError):
-                timeout = 0
-        if timeout < 1:
-            return {
-                "error": "timeoutMs must be positive",
-                "kind": COMMAND_ERROR,
-                "retryable": True,
-                "suggestion": f"省略则默认 {DEFAULT_COMMAND_TIMEOUT_MS}ms，上限 {MAX_COMMAND_TIMEOUT_MS}ms。",
-            }
+        requested_timeout, timeout_error = _parse_command_timeout_ms(args)
+        if timeout_error is not None:
+            return timeout_error
 
-        requested_timeout = timeout
-        if timeout < MIN_COMMAND_TIMEOUT_MS:
-            # 模型传 20-30s 是把它当命令超时，而这里 68s 花在隔离层初始化上。
-            # 钳到下限，并在响应里回报实际值，避免"每条都 124 且看不出原因"。
-            timeout = MIN_COMMAND_TIMEOUT_MS
         background = bool(args.get("runInBackground") or args.get("run_in_background"))
         if background:
-            return await self._start_background(
+            resp = await self._start_background(
                 sandbox,
                 command=command,
                 argv=args.get("args"),
                 envs=args.get("envs"),
                 cwd=cwd,
             )
+            if args.get("timeoutMs") is not None:
+                # 后台任务没有总超时（见 docs/shell-job-pr-plan.md）：参数被忽略这件事
+                # 必须说出口——静默丢弃会让模型以为任务到点会自己停下。
+                resp["timeoutIgnored"] = True
+            return resp
 
+        timeout = requested_timeout
+        if timeout < MIN_COMMAND_TIMEOUT_MS:
+            # 模型传 20-30s 是把它当命令超时，而这里 68s 花在隔离层初始化上。
+            # 钳到下限，并在响应里回报实际值，避免"每条都 124 且看不出原因"。
+            timeout = MIN_COMMAND_TIMEOUT_MS
         capped = min(timeout, MAX_COMMAND_TIMEOUT_MS)
         resp = await self._run_foreground(
             sandbox,
@@ -1612,7 +1685,7 @@ class SandboxToolSet:
     ) -> dict:
         command = (args.get("command") or "").strip()
         if not command:
-            raise ValueError("command is required")
+            return _missing_command_error()
         blocked = reject_global_process_kill(_join_argv(command, args.get("args")))
         if blocked:
             return blocked
@@ -1797,11 +1870,10 @@ class SandboxToolSet:
         Job 可能由上一个 run 创建，跨 run 没有共享的事件对象。轮询 0.2s 的代价
         远小于"再起一次模型请求"，这也是它相对 `sleep 3; cat ...` 的全部价值。
         """
-        try:
-            wait_ms = int(args.get("waitMs") or args.get("wait_ms") or 0)
-        except (TypeError, ValueError):
-            wait_ms = 0
-        wait_ms = max(0, min(wait_ms, MAX_JOB_WAIT_MS))
+        requested_wait_ms, wait_error = _parse_wait_ms(args)
+        if wait_error is not None:
+            return wait_error
+        wait_ms = min(requested_wait_ms, MAX_JOB_WAIT_MS)
 
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -1815,6 +1887,9 @@ class SandboxToolSet:
 
         view = self._job_view(job)
         view["waitedMs"] = round((loop.time() - started) * 1000)
+        if wait_ms != requested_wait_ms:
+            # 与 timeoutClampedToMs 同一条规则：只在真的改写过参数时回报。
+            view["waitClampedToMs"] = wait_ms
         return view
 
     async def _stop_job(

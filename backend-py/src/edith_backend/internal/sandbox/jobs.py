@@ -163,20 +163,40 @@ class JobRegistry:
                 return None
             if job.finished:
                 return job
-            job.exit_code = exit_code
-            if exit_code is None:
-                job.status = JobStatus.UNKNOWN
-                job.note = "exit_code_missing"
-            elif exit_code == 0:
-                job.status = JobStatus.EXITED
-                job.note = "reap"
-            else:
-                job.status = JobStatus.FAILED
-                job.note = "reap"
-            job.finished_at = time.time()
+            self._apply_exit_locked(job, exit_code)
             self._persist_locked()
             self._enqueue_completed_locked(job)
             return job
+
+    def finish_pid(self, owner: Owner, pid: int, exit_code: int | None) -> Job | None:
+        """按 `(owner, pid)` 给仍在 RUNNING 的任务补终态（退出码来自沙箱 rc 文件）。
+
+        用途：`BackgroundRegistry.list()` 比后台监控 task 先看到会话后台任务退出时，
+        由台账直接把真实退出码落到 Job，避免 `mark_gone` 把它记成 UNKNOWN。
+        终态不覆盖的规则与 `finish` 相同。
+        """
+        with self._lock:
+            job = self._running_by_pid_locked(owner, pid)
+            if job is None:
+                return None
+            self._apply_exit_locked(job, exit_code)
+            self._persist_locked()
+            self._enqueue_completed_locked(job)
+            return job
+
+    @staticmethod
+    def _apply_exit_locked(job: Job, exit_code: int | None) -> None:
+        job.exit_code = exit_code
+        if exit_code is None:
+            job.status = JobStatus.UNKNOWN
+            job.note = "exit_code_missing"
+        elif exit_code == 0:
+            job.status = JobStatus.EXITED
+            job.note = "reap"
+        else:
+            job.status = JobStatus.FAILED
+            job.note = "reap"
+        job.finished_at = time.time()
 
     def mark_stopped(self, owner: Owner, pid: int) -> Job | None:
         """被我们主动终止：状态以 STOPPED 为准，exit_code 只作参考（不填）。"""
@@ -348,6 +368,10 @@ def finish(job_id: str, exit_code: int | None) -> Job | None:
     return registry.finish(job_id, exit_code)
 
 
+def finish_pid(owner: Owner, pid: int, exit_code: int | None) -> Job | None:
+    return registry.finish_pid(owner, pid, exit_code)
+
+
 def mark_stopped(owner: Owner, pid: int) -> Job | None:
     return registry.mark_stopped(owner, pid)
 
@@ -401,6 +425,7 @@ __all__ = [
     "drain_completed",
     "find_running",
     "finish",
+    "finish_pid",
     "get",
     "list_jobs",
     "mark_gone",

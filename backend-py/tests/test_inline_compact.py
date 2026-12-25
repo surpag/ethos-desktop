@@ -12,9 +12,16 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import aiosqlite
+
 from edith_backend.internal.agentrun.execution import (
+    HISTORY_THRESHOLD_RATIO,
+    INLINE_COMPACT_COOLDOWN_ROUNDS,
+    INLINE_COMPACT_SOFT_RATIO,
+    MAX_INLINE_COMPACTS,
     SUMMARY_TAG,
     _compact_in_memory,
+    _inline_compact_trigger,
     _tool_pairs_intact,
     is_summary_message,
 )
@@ -203,3 +210,186 @@ def test_inline_compact_propagates_usage() -> None:
     assert ok
     assert tokens is not None
     assert tokens.total_tokens == 120
+
+
+def _trigger(
+    estimated: int,
+    *,
+    budget: int = 800_000,
+    soft: int = 300_000,
+    compacts: int = 0,
+    round_index: int = 0,
+    last: int = -INLINE_COMPACT_COOLDOWN_ROUNDS,
+) -> str | None:
+    return _inline_compact_trigger(
+        estimated,
+        budget,
+        soft,
+        compacts_done=compacts,
+        max_compacts=MAX_INLINE_COMPACTS,
+        round_index=round_index,
+        last_compact_round=last,
+    )
+
+
+def test_soft_ratio_aligns_with_history_threshold() -> None:
+    """run 内软线必须与历史摘要触发线同口径（都是「该压了」），不能各自漂移。"""
+    assert INLINE_COMPACT_SOFT_RATIO == HISTORY_THRESHOLD_RATIO
+
+
+def test_soft_trigger_fires_between_soft_and_hard_line() -> None:
+    """300k~800k 之间：旧行为一次都不压（12-23 花房 30 万 token 0 次压缩），现在软线压。"""
+    assert _trigger(400_000) == "soft"
+    # 严格大于才触发
+    assert _trigger(300_000) is None
+    assert _trigger(50_000) is None
+
+
+def test_hard_trigger_unchanged_and_wins_over_soft() -> None:
+    """硬线语义保持原样：越线必压（不看冷却），次数用尽返回 None 交调用方收尾。"""
+    assert _trigger(900_000, round_index=1, last=0) == "budget"
+    assert _trigger(900_000, compacts=MAX_INLINE_COMPACTS) is None
+    assert _trigger(400_000, compacts=MAX_INLINE_COMPACTS) is None
+
+
+def test_soft_trigger_respects_cooldown() -> None:
+    """冷却期内不重复尝试：压缩后最近窗口本身仍越线时不能每轮都压。"""
+    assert _trigger(400_000, round_index=5, last=0) is None
+    assert (
+        _trigger(400_000, round_index=INLINE_COMPACT_COOLDOWN_ROUNDS, last=0) == "soft"
+    )
+
+
+def test_compact_accepts_trigger_kwarg() -> None:
+    """触发原因透传到压缩实现（写进摘要步骤 metadata，复盘可区分软/硬触发）。"""
+    messages = _messages(turns=20)
+
+    async def run():
+        tracer = new_tracer(None, "req-trigger", "u1", "s1")
+        return await _compact_in_memory(
+            _FakeClient(_FakeCompletions()),
+            _definition(),
+            messages,
+            200,
+            tracer,
+            "req-trigger",
+            trigger="soft",
+        )
+
+    compacted, _, ok = asyncio.run(run())
+    assert ok
+    assert is_summary_message(compacted[1])
+
+
+class _LoopCompletions:
+    """chat 循环用的假模型：永远回一句无工具调用的 `done`（跑完 1 轮即收尾）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        chunk = SimpleNamespace(
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        content="done",
+                        reasoning_content=None,
+                        tool_calls=None,
+                        model_extra=None,
+                        reasoning=None,
+                    ),
+                    finish_reason="stop",
+                )
+            ],
+        )
+
+        async def gen():
+            yield chunk
+
+        return gen()
+
+
+def _run_loop(monkeypatch, message: str, compact_ok: bool):
+    """驱动一次 `chat()`，截住 run 内压缩，记录触发原因与调用次数。"""
+    from edith_backend.internal.agentrun import execution
+    from edith_backend.internal.agentrun.configuration import ConfiguredRun
+    from edith_backend.internal.agentrun.run_log import RunEventLog
+    from edith_backend.internal.agentrun.types import Request
+    from edith_backend.internal.permissions.types import PermissionLevel
+    from edith_backend.internal.session.schema import create_schema
+    from edith_backend.internal.session.store import SessionStore
+
+    seen: list[str] = []
+    completions = _LoopCompletions()
+
+    async def spy(*args, **kwargs):
+        seen.append(kwargs.get("trigger", ""))
+        return args[2], None, compact_ok
+
+    monkeypatch.setattr(execution, "_compact_in_memory", spy)
+    monkeypatch.setattr(
+        execution, "AsyncOpenAI", lambda **kwargs: _FakeClient(completions)
+    )
+
+    request = Request(
+        request_id="req-loop",
+        user_id="u1",
+        session_id="s1",
+        message="go",
+        workspace_id="",
+        interactive=True,
+    )
+    definition = ModelDefinition(
+        id="m1",
+        provider_id="p1",
+        name="fake",
+        api_model="fake-model",
+        base_url="http://127.0.0.1:1",
+        context_window=10_000,
+    )
+    configured = ConfiguredRun(
+        request=request,
+        definition=definition,
+        api_key="k",
+        system_instruction="你是 EDITH",
+        image_urls=[],
+        message=message,
+    )
+
+    async def go():
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await create_schema(db)
+        try:
+            store = SessionStore(db)
+            events = RunEventLog(request_id="req-loop")
+            return await execution.chat(
+                configured,
+                store,
+                events,
+                "assistant_req-loop",
+                tools=None,
+                tool_executor=None,
+                permission_level=PermissionLevel.FULL,
+            )
+        finally:
+            await db.close()
+
+    result = asyncio.run(go())
+    return seen, result, completions
+
+
+def test_loop_triggers_soft_compaction_between_soft_and_hard_line(monkeypatch) -> None:
+    """软线在循环里真的生效：7500 token 左右（软线 3000、硬线 8000）就该压。"""
+    seen, result, _ = _run_loop(monkeypatch, "a" * 30_000, compact_ok=True)
+    assert seen == ["soft"]
+    assert result[3] == "completed"
+
+
+def test_loop_keeps_hard_budget_exhausted_when_compaction_fails(monkeypatch) -> None:
+    """越过 0.8 硬线且压缩失败：仍按旧语义收尾，不能悄悄继续请求。"""
+    seen, result, _ = _run_loop(monkeypatch, "a" * 40_000, compact_ok=False)
+    assert seen == ["budget"]
+    assert result[3] == "context_budget_exhausted"

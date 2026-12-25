@@ -18,6 +18,7 @@ from .manager import (
     BACKEND_ENV,
     UNSAFE_HOST_ENV,
     ExecPlan,
+    confirm_asrt_session,
     finish,
     health,
     plan,
@@ -26,6 +27,7 @@ from .manager import (
     record_refusal,
     reset,
     resolve,
+    verified_backend,
 )
 
 __all__ = [
@@ -34,6 +36,7 @@ __all__ = [
     "ExecPlan",
     "SandboxUnavailable",
     "audit",
+    "confirm_asrt_session",
     "finish",
     "health",
     "plan",
@@ -43,4 +46,5 @@ __all__ = [
     "reset",
     "resolve",
     "store",
+    "verified_backend",
 ]

@@ -43,6 +43,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import jobs, process_store
 
@@ -57,6 +58,24 @@ Owner = tuple[str, str]
 STATUS_ACTIVE = "active"
 STATUS_SUSPECTED = "suspected"
 STATUS_ACKNOWLEDGED = "acknowledged"
+
+#: 托管方式：
+#: - `""`（legacy）：宿主直接起的进程，pid 是宿主可见 PID，可用创建时刻+镜像核验；
+#: - `"asrt-session"`：在 ASRT 长驻会话内启动的后台任务（#12 遗留）。pid 是沙箱内
+#:   Windows PID，宿主无权 OpenProcess/终止（srt-sandbox 账户）；生命周期由会话内
+#:   watcher 通过文件协议托管：退出写 `rc`、终止写 `kill`→`killed`。这类条目**不能**
+#:   用宿主 pid 身份核验（同号可能是无关宿主进程），只能看文件证据；证据不足时不杀。
+MANAGER_HOST = ""
+MANAGER_ASRT_SESSION = "asrt-session"
+
+#: 会话后台任务的控制文件名（与 asrt_session watcher 协议一致）。
+BG_RC_NAME = "rc"
+BG_KILL_NAME = "kill"
+BG_KILLED_NAME = "killed"
+BG_PID_NAME = "winpid"
+
+#: 等待 watcher 确认终止的上限（秒）。watcher 空闲轮询 0.08s；给足启动/调度余量。
+BG_TERMINATE_TIMEOUT_S = 10.0
 
 
 class ProcessNotOwned(ProcessLookupError):
@@ -117,6 +136,14 @@ class BackgroundProcess:
     #: 登记它的后端实例 id（`uuid4`）。只用于诊断"这批是上一次进程留下的"，
     #: **不作为杀进程的依据**：重启后它一定对不上，拿它做判据等于永不恢复。
     instance_id: str = ""
+    #: 托管方式（见 `MANAGER_*`）。空 = 宿主直接起的进程（legacy 语义不变）。
+    manager: str = ""
+    #: 会话托管条目的退出码文件（宿主可读的沙箱内路径）；宿主托管条目为空。
+    exit_path: str = ""
+
+    @property
+    def session_managed(self) -> bool:
+        return self.manager == MANAGER_ASRT_SESSION and bool(self.exit_path)
 
 
 def owner_of(user_id: str, session_id: str, sandbox_id: str = "") -> Owner:
@@ -301,12 +328,86 @@ def _probe(pid: int) -> tuple[bool, float | None]:
     return (identity.alive, identity.create_time)
 
 
+# ---- 会话托管后台任务（#12 遗留）的文件协议 ----
+#
+# 这些条目的 pid 在 srt-sandbox 账户下运行，宿主无法（也不应该）按宿主 pid
+# 去 OpenProcess/terminate：同号可能是无关宿主进程。权威证据是会话内 watcher
+# 写的文件：`rc`（退出码，存在即已退出）、`kill`（宿主写）、`killed`（watcher
+# 结束后写）。协议与 `asrt_session` 的 watcher 模板一一对应。
+
+
+def _bg_dir(exit_path: str) -> Path:
+    return Path(exit_path).parent
+
+
+def _session_exited(exit_path: str) -> bool:
+    if not exit_path:
+        return True
+    directory = _bg_dir(exit_path)
+    return (directory / BG_RC_NAME).exists() or (
+        directory / BG_KILLED_NAME
+    ).exists()
+
+
+def session_exit_code(exit_path: str) -> int | None:
+    """读会话后台任务的退出码；文件不存在/不可解析返回 None。"""
+    if not exit_path:
+        return None
+    try:
+        text = (Path(exit_path)).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def session_background_terminate(
+    exit_path: str, timeout: float = BG_TERMINATE_TIMEOUT_S
+) -> tuple[bool, str]:
+    """请求 watcher 终止会话内后台任务。返回 `(是否确认结束, 原因)`。
+
+    原因：`terminated` / `already_exited` / `terminate_failed`。
+    watcher 在主循环和前台命令等待循环里都会扫描 `kill`；任务目录消失/会话已
+    结束且没有 `rc`/`killed` 时无法确认，返回 `terminate_failed`（fail-closed）。
+    """
+    if not exit_path:
+        return (False, "terminate_failed")
+    rc = Path(exit_path)
+    directory = rc.parent
+    if rc.exists():
+        return (True, "already_exited")
+    killed = directory / BG_KILLED_NAME
+    if killed.exists():
+        return (True, "terminated")
+    if not directory.is_dir():
+        return (False, "terminate_failed")
+    try:
+        (directory / BG_KILL_NAME).write_text("1", encoding="utf-8")
+    except OSError:
+        return (False, "terminate_failed")
+    deadline = time.monotonic() + max(timeout, 0.1)
+    while time.monotonic() < deadline:
+        if killed.exists():
+            return (True, "terminated")
+        if rc.exists():
+            return (True, "already_exited")
+        time.sleep(0.05)
+    return (False, "terminate_failed")
+
+
 def _still_same(entry: BackgroundProcess) -> bool:
     """登记的那一条是否仍然是"同一个进程"。
 
     存活但创建时刻对不上 = pid 已被系统复用给另一个进程。这种情况必须先摘记录再
     拒绝操作，否则下一次 kill 就会杀错人。
+
+    会话托管条目不能用宿主 `_inspect(pid)` 判：那个 pid 属于 srt-sandbox 账户，
+    宿主探测的是同号的宿主进程（可能根本打不开或误判）。权威依据只有退出文件。
     """
+    if entry.session_managed:
+        return not _session_exited(entry.exit_path)
     identity = _inspect(entry.pid)
     if not identity.alive:
         return False
@@ -496,6 +597,8 @@ def _row_context(row: dict) -> dict:
         "executable": row.get("executable", ""),
         "cmd": row.get("cmd", ""),
         "cwd": row.get("cwd", ""),
+        "manager": row.get("manager", ""),
+        "exit_path": row.get("exit_path", ""),
     }
 
 
@@ -528,7 +631,18 @@ def rollback(entry: BackgroundProcess) -> tuple[bool, str]:
     为什么要再比一次创建时刻：`register` 的探测与这里的回滚之间隔着一次失败的
     磁盘写，这段时间里进程完全可能已经退出、pid 被系统复用。凭 pid 直接
     `taskkill` 会杀到无关进程——台账在别处一直在防这件事，回滚路径不能例外。
+
+    会话托管条目不走宿主 pid 核验：命令由会话 watcher 以子 shell 启动，pid 在
+    srt-sandbox 账户下；回滚通过该任务专属目录的 `kill` 文件完成，目录本身是
+    唯一性凭据（uuid），不存在 PID 复用歧义。
     """
+    if entry.session_managed:
+        if _session_exited(entry.exit_path):
+            return (True, "already_exited")
+        ok, reason = session_background_terminate(entry.exit_path)
+        if ok:
+            return (True, "terminated")
+        return (False, "terminate_failed" if reason == "terminate_failed" else "identity_unconfirmed")
     identity = _inspect(entry.pid)
     if not identity.alive:
         return (True, "already_exited")
@@ -558,6 +672,8 @@ def record_rollback_failure(entry: BackgroundProcess, owner: Owner, *, detail: s
             "cwd": entry.cwd,
             "started_at": entry.started_at,
             "instance_id": entry.instance_id,
+            "manager": entry.manager,
+            "exit_path": entry.exit_path,
             "user_id": owner[0],
             "session_id": owner[1],
         }
@@ -662,6 +778,8 @@ class BackgroundRegistry:
                         "instance_id": entry.instance_id,
                         "user_id": user_id,
                         "session_id": session_id,
+                        "manager": entry.manager,
+                        "exit_path": entry.exit_path,
                         # 运行期登记的条目状态是 active。suspected / acknowledged
                         # 只会出现在"上次运行留下的记录"里（见 `recover`）。
                         "status": STATUS_ACTIVE,
@@ -687,8 +805,24 @@ class BackgroundRegistry:
 
     # ---- 运行时 ----
 
+    def _store_entry_locked(self, owner: Owner, entry: BackgroundProcess) -> None:
+        """写入内存条目并落盘；失败回滚内存并抛 `PersistenceFailed`。"""
+        with self._lock:
+            self._by_owner.setdefault(owner, {})[entry.pid] = entry
+            ok = process_store.save(
+                self._rows_locked(), instance_id=self.instance_id
+            )
+            if not ok:
+                bucket = self._by_owner.get(owner) or {}
+                bucket.pop(entry.pid, None)
+                if not bucket:
+                    self._by_owner.pop(owner, None)
+                raise PersistenceFailed(
+                    entry, owner, "process_ledger_write_failed"
+                )
+
     def register(self, owner: Owner, *, pid: int, cmd: str, cwd: str) -> BackgroundProcess:
-        """登记后台进程。**落盘失败就抛 `PersistenceFailed`，不允许静默放行。**
+        """登记宿主直接启动的后台进程。**落盘失败就抛 `PersistenceFailed`。**
 
         为什么不能"先返回成功、后台再补写"：工具会立刻告诉模型"已启动"，
         而模型接下来可能依赖"重启后它还在"。写不进去就必须当场回滚，
@@ -707,18 +841,53 @@ class BackgroundRegistry:
             executable=identity.image,
             instance_id=self.instance_id,
         )
-        with self._lock:
-            self._by_owner.setdefault(owner, {})[pid] = entry
-            ok = process_store.save(
-                self._rows_locked(), instance_id=self.instance_id
-            )
-            if not ok:
-                bucket = self._by_owner.get(owner) or {}
-                bucket.pop(pid, None)
-                if not bucket:
-                    self._by_owner.pop(owner, None)
-                raise PersistenceFailed(entry, owner, "process_ledger_write_failed")
+        self._store_entry_locked(owner, entry)
         return entry
+
+    def register_session(
+        self,
+        owner: Owner,
+        *,
+        pid: int,
+        cmd: str,
+        cwd: str,
+        exit_path: str,
+    ) -> BackgroundProcess:
+        """登记 ASRT 长驻会话内启动的后台任务（#12 遗留）。
+
+        与 `register` 的差别：pid 在 srt-sandbox 账户下，宿主不能也不应该做
+        `_inspect` 身份核验（同号可能是无关宿主进程）；身份与存活证据是会话目录里的
+        退出文件（`exit_path`）。落盘失败同样抛 `PersistenceFailed`，由调用方回滚。
+        """
+        entry = BackgroundProcess(
+            pid=pid,
+            cmd=cmd,
+            cwd=cwd,
+            started_at=time.time(),
+            create_time=None,
+            executable="",
+            instance_id=self.instance_id,
+            manager=MANAGER_ASRT_SESSION,
+            exit_path=exit_path,
+        )
+        self._store_entry_locked(owner, entry)
+        return entry
+
+    def forget(self, owner: Owner, pid: int) -> bool:
+        """从内存台账摘除条目（不归档 Job，不杀进程）。后台监控 task 用。"""
+        with self._lock:
+            bucket = self._by_owner.get(owner)
+            if not bucket or pid not in bucket:
+                return False
+            bucket.pop(pid, None)
+            if not bucket:
+                self._by_owner.pop(owner, None)
+            self._persist_locked()
+            return True
+
+    def contains(self, owner: Owner, pid: int) -> bool:
+        with self._lock:
+            return pid in (self._by_owner.get(owner) or {})
 
     def list(self, owner: Owner) -> list[BackgroundProcess]:
         """存活中的登记项；顺手摘掉已退出 / pid 已被复用的条目。
@@ -726,8 +895,11 @@ class BackgroundRegistry:
         摘除动作**必须**同时归档到 Job 记录：这一步是本类里唯一销毁证据的地方，
         进程是正常结束、崩溃退出还是被外部杀掉，全靠 Job 那条终态区分。只摘不
         归档，模型看到的就是"列表里没了"，而不是"任务失败了"。
+
+        会话托管条目会带上读到的 `rc` 退出码交给 Job，避免 `mark_gone` 把真实
+        退出码抹成 UNKNOWN（监控 task 与 list 是竞争关系，先到者生效）。
         """
-        gone: list[int] = []
+        gone: list[tuple[int, int | None, bool]] = []
         with self._lock:
             bucket = self._by_owner.get(owner)
             if not bucket:
@@ -738,7 +910,12 @@ class BackgroundRegistry:
                 if not _still_same(entry):
                     bucket.pop(pid, None)
                     removed = True
-                    gone.append(pid)
+                    code = (
+                        session_exit_code(entry.exit_path)
+                        if entry.session_managed
+                        else None
+                    )
+                    gone.append((pid, code, entry.session_managed))
                     continue
                 alive.append(entry)
             if not bucket:
@@ -748,8 +925,13 @@ class BackgroundRegistry:
                 # 下次启动会把它当成可疑孤儿重新报一遍。
                 self._persist_locked()
         # 归档放在锁外：Job 侧有自己的线程锁与文件锁，嵌套进来只会拉长临界区。
-        for pid in gone:
-            jobs.mark_gone(owner, pid)
+        for pid, code, session_managed in gone:
+            if session_managed and code is not None:
+                jobs.finish_pid(owner, pid, code)
+            elif session_managed:
+                jobs.mark_gone(owner, pid)
+            else:
+                jobs.mark_gone(owner, pid)
         return alive
 
     def kill(self, owner: Owner, pid: int) -> BackgroundProcess:
@@ -769,10 +951,37 @@ class BackgroundRegistry:
             stale = not _still_same(entry)
             self._persist_locked()
         if stale:
+            if entry.session_managed:
+                code = session_exit_code(entry.exit_path)
+                if code is not None:
+                    jobs.finish_pid(owner, pid, code)
+                else:
+                    jobs.mark_gone(owner, pid)
             raise ProcessNotOwned(
                 f"pid {pid} 已经退出（或该 pid 已被系统复用给另一个进程），未执行结束操作。"
                 "请先用 sandbox_list_processes 确认当前进程再操作。"
             )
+        if entry.session_managed:
+            ok, reason = session_background_terminate(entry.exit_path)
+            if reason == "already_exited":
+                code = session_exit_code(entry.exit_path)
+                if code is not None:
+                    jobs.finish_pid(owner, pid, code)
+                else:
+                    jobs.mark_gone(owner, pid)
+                raise ProcessNotOwned(
+                    f"pid {pid} 在终结前已经退出，未执行结束操作。"
+                    "请先用 sandbox_list_processes 确认当前进程再操作。"
+                )
+            if not ok:
+                with self._lock:
+                    self._by_owner.setdefault(owner, {})[pid] = entry
+                    self._persist_locked()
+                raise ProcessNotOwned(
+                    f"pid {pid} 无法结束（隔离会话未确认终止请求），记录已保留。"
+                )
+            jobs.mark_stopped(owner, pid)
+            return entry
         ok, reason = terminate_verified(
             pid, create_time=entry.create_time, image=entry.executable
         )
@@ -804,7 +1013,10 @@ class BackgroundRegistry:
             if entries:
                 self._persist_locked()
         for entry in entries:
-            if _still_same(entry):
+            if entry.session_managed:
+                if not _session_exited(entry.exit_path):
+                    session_background_terminate(entry.exit_path)
+            elif _still_same(entry):
                 terminate_verified(
                     entry.pid, create_time=entry.create_time, image=entry.executable
                 )
@@ -887,6 +1099,38 @@ class BackgroundRegistry:
                 # 决定，不是进程状态，把两者混在一起等于在报告里制造假事实。
                 acknowledged.append(pid)
                 remaining.append(row)
+                continue
+
+            if str(row.get("manager") or "") == MANAGER_ASRT_SESSION:
+                # 会话托管条目：pid 属于 srt-sandbox 账户，宿主不能拿 pid 做
+                # 身份核验/终结（同号可能是无关宿主进程）。只能看会话写出的
+                # 退出文件：有 rc/killed = 已结束（记录过期，删）；没有 = 证据不足，
+                # 不杀、保留为 suspected 等人处理（fail-closed，与 legacy 一致）。
+                exit_path = str(row.get("exit_path") or "")
+                if _session_exited(exit_path):
+                    gone.append(pid)
+                    self._forget_pid(pid)
+                    process_store.audit(
+                        {"action": "drop", "reason": "session_exited", **context}
+                    )
+                else:
+                    unknown.append(pid)
+                    _mark_suspected(row, "unknown")
+                    remaining.append(row)
+                    logger.warning(
+                        "sandbox_orphan_suspected pid=%s user=%s session=%s "
+                        "reason=session_managed_unverifiable",
+                        pid,
+                        context["user_id"],
+                        context["session_id"],
+                    )
+                    process_store.audit(
+                        {
+                            "action": "keep",
+                            "reason": "session_managed_unverifiable",
+                            **context,
+                        }
+                    )
                 continue
 
             recorded_time = _recorded_time(row)
@@ -1012,6 +1256,37 @@ class BackgroundRegistry:
         described: list[dict] = []
         for row in rows:
             pid = int(row["pid"])
+            if str(row.get("manager") or "") == MANAGER_ASRT_SESSION:
+                # 会话托管条目：不能用宿主 pid 探测（同号可能是无关宿主进程），
+                # 只看退出文件。没有退出文件 = unknown（不杀、保留）。
+                exit_path = str(row.get("exit_path") or "")
+                exited = _session_exited(exit_path)
+                described.append(
+                    {
+                        "pid": pid,
+                        "status": str(row.get("status") or STATUS_ACTIVE),
+                        "verdict": "gone" if exited else "unknown",
+                        "user_id": row.get("user_id", ""),
+                        "session_id": row.get("session_id", ""),
+                        "instance_id": row.get("instance_id", ""),
+                        "cmd": row.get("cmd", ""),
+                        "cwd": row.get("cwd", ""),
+                        "started_at": row.get("started_at"),
+                        "recorded_create_time": _recorded_time(row),
+                        "recorded_executable": row.get("executable", ""),
+                        "alive": not exited,
+                        "current_create_time": None,
+                        "current_executable": "",
+                        "manager": MANAGER_ASRT_SESSION,
+                        "exit_path": exit_path,
+                        "last_verdict": row.get("last_verdict"),
+                        "last_checked_at": row.get("last_checked_at"),
+                        "acknowledged_at": row.get("acknowledged_at"),
+                        "acknowledged_reason": row.get("acknowledged_reason"),
+                        "acknowledged_result": row.get("acknowledged_result"),
+                    }
+                )
+                continue
             identity = _inspect(pid)
             recorded_time = _recorded_time(row)
             described.append(
@@ -1055,6 +1330,21 @@ class BackgroundRegistry:
             )
 
         context = _row_context(row)
+        if str(row.get("manager") or "") == MANAGER_ASRT_SESSION:
+            # 会话托管条目没有宿主身份证据：有退出文件就删记录，否则保持 unknown。
+            if _session_exited(str(row.get("exit_path") or "")):
+                process_store.save([], instance_id=self.instance_id, drop_pids={pid})
+                process_store.audit(
+                    {"action": "retry_drop", "reason": "session_exited", **context}
+                )
+                return {**context, "result": "gone", "terminated": False}
+            _mark_suspected(row, "unknown")
+            process_store.save([row], instance_id=self.instance_id, patch_pids={pid})
+            process_store.audit(
+                {"action": "retry_keep", "reason": "session_managed_unverifiable", **context}
+            )
+            return {**context, "result": "unknown", "terminated": False}
+
         identity = _inspect(pid)
         verdict = _identity_verdict(
             _recorded_time(row), str(row.get("executable") or ""), identity
@@ -1210,8 +1500,105 @@ def reap(
     task.add_done_callback(_reapers.discard)
 
 
+#: 会话托管后台任务的监控 task。与 `_reapers` 分开持有：它们的退出来源是
+#: 会话内 watcher 写的 rc 文件，不是宿主 `asyncio.Process`。
+_session_reapers: set[asyncio.Task] = set()
+
+#: 监控 task 给 watcher 写心跳的间隔（秒）。watcher 的 IDLE 是 30 分钟；只要
+#: 宿主监控在跑，心跳持续刷新它的空闲计时，有后台任务时不会被空闲回收；宿主
+#: 崩溃后心跳消失，watcher 仍会在 IDLE 后自退出并清理后台进程。
+_SESSION_HEARTBEAT_INTERVAL_S = 2.0
+
+
+async def _watch_session_background(
+    owner: Owner,
+    pid: int,
+    exit_path: str,
+    on_exit: Callable[[int | None], None] | None,
+    session_dir: Path | None,
+) -> None:
+    """等会话内后台任务结束：读 `rc` 拿退出码，经 `on_exit` 交出去。
+
+    终止路径（kill/release）会先把条目从台账摘掉再请求 watcher 杀进程，所以
+    "条目不在台账里"就是停止监控的信号——此时终态由 kill/release 负责写
+    `STOPPED`，监控不能抢先用 `rc` 或 `None` 覆盖它。
+    """
+    rc = Path(exit_path)
+    directory = rc.parent
+    killed = directory / BG_KILLED_NAME
+    heartbeat = (session_dir / "hb") if session_dir is not None else None
+    last_heartbeat = 0.0
+    loop = asyncio.get_running_loop()
+    unreadable = 0
+    while True:
+        try:
+            if not registry.contains(owner, pid):
+                return
+            if rc.exists():
+                code = session_exit_code(exit_path)
+                if code is None:
+                    unreadable += 1
+                    if unreadable < 50:
+                        await asyncio.sleep(0.02)
+                        continue
+                registry.forget(owner, pid)
+                if on_exit is not None:
+                    on_exit(code)
+                return
+            if session_dir is not None and not session_dir.is_dir():
+                # 会话目录被清理（会话关闭/后端崩溃兜底回收）：无法确认退出码。
+                registry.forget(owner, pid)
+                if on_exit is not None:
+                    on_exit(None)
+                return
+            if killed.exists():
+                # watcher 已确认终止，但登记还在（kill 请求不是走台账摘除的异常
+                # 路径）：不猜成功，按"拿不到退出码"收尾。
+                registry.forget(owner, pid)
+                if on_exit is not None:
+                    on_exit(None)
+                return
+            now = loop.time()
+            if heartbeat is not None and now - last_heartbeat >= _SESSION_HEARTBEAT_INTERVAL_S:
+                try:
+                    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+                    heartbeat.write_text("1", encoding="utf-8")
+                    last_heartbeat = now
+                except OSError:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 监控失败不能拖垮进程台账
+            logger.debug("session_background_watch_failed", exc_info=True)
+        await asyncio.sleep(0.1)
+
+
+def reap_session(
+    owner: Owner,
+    pid: int,
+    exit_path: str,
+    on_exit: Callable[[int | None], None] | None = None,
+    *,
+    session_dir: Path | None = None,
+) -> None:
+    """监控会话托管后台任务退出（对应宿主进程的 `reap`）。"""
+    task = asyncio.ensure_future(
+        _watch_session_background(owner, pid, exit_path, on_exit, session_dir)
+    )
+    _session_reapers.add(task)
+    task.add_done_callback(_session_reapers.discard)
+
+
 def register(owner: Owner, *, pid: int, cmd: str, cwd: str) -> BackgroundProcess:
     return registry.register(owner, pid=pid, cmd=cmd, cwd=cwd)
+
+
+def register_session(
+    owner: Owner, *, pid: int, cmd: str, cwd: str, exit_path: str
+) -> BackgroundProcess:
+    return registry.register_session(
+        owner, pid=pid, cmd=cmd, cwd=cwd, exit_path=exit_path
+    )
 
 
 def list_processes(owner: Owner) -> list[BackgroundProcess]:

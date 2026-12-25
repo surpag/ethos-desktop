@@ -17,7 +17,12 @@ from edith_backend.internal.isolation import audit
 from edith_backend.internal.isolation.backends import asrt
 from edith_backend.internal.isolation.capabilities import BackendCapability
 from edith_backend.internal.isolation.errors import SandboxUnavailable
-from edith_backend.internal.isolation.manager import plan, resolve
+from edith_backend.internal.isolation.manager import (
+    confirm_asrt_session,
+    plan,
+    resolve,
+    verified_backend,
+)
 from edith_backend.internal.isolation.policy import (
     build_policy,
     windows_acl_denied_paths,
@@ -106,6 +111,75 @@ def test_installed_but_broken_backend_reports_init_failed(monkeypatch, tmp_path:
         )
     assert excinfo.value.reason == SandboxUnavailable.INIT_FAILED
     assert "acl grant" in str(excinfo.value)
+
+
+def test_deferred_asrt_verify_defers_to_session_start(monkeypatch) -> None:
+    """首条会话命令：resolve(verify=False) 不跑独立 verify_asrt，会话跑通后确认可用。"""
+    monkeypatch.setenv(isolation.BACKEND_ENV, "asrt")
+    verify_calls: list[BackendCapability] = []
+    monkeypatch.setattr(
+        "edith_backend.internal.isolation.manager.probe_asrt",
+        lambda: BackendCapability(
+            name="asrt", kind="asrt", available=True, location="srt", version="0.0.83"
+        ),
+    )
+    monkeypatch.setattr(
+        "edith_backend.internal.isolation.manager.verify_asrt",
+        lambda cap: (verify_calls.append(cap), (True, ""))[1],
+    )
+    monkeypatch.setattr(
+        "edith_backend.internal.isolation.manager.win_acl.ensure_deny",
+        lambda paths: (True, ""),
+    )
+    monkeypatch.setattr(
+        "edith_backend.internal.isolation.manager.win_acl.reconcile",
+        lambda paths: (True, ""),
+    )
+
+    cap = resolve(verify=False)
+    assert cap.kind == "asrt"
+    assert verify_calls == []
+    assert verified_backend() is None
+    # pending 复用：下一条命令在会话确认前不重复 probe
+    assert resolve(verify=False) is cap
+    assert verify_calls == []
+
+    confirm_asrt_session()
+    assert verified_backend() == "asrt"
+    assert resolve() is cap
+    assert verify_calls == []
+
+
+def test_deferred_asrt_verify_still_fails_closed(monkeypatch) -> None:
+    """pending 状态不能绕过真正验证：失败缓存优先，会话确认不能把失败翻案。"""
+    monkeypatch.setenv(isolation.BACKEND_ENV, "asrt")
+    monkeypatch.setattr(
+        "edith_backend.internal.isolation.manager.probe_asrt",
+        lambda: BackendCapability(
+            name="asrt", kind="asrt", available=True, location="srt", version="0.0.83"
+        ),
+    )
+    monkeypatch.setattr(
+        "edith_backend.internal.isolation.manager.verify_asrt",
+        lambda cap: (False, "srt 卡在 srt-win acl grant --persistent"),
+    )
+    monkeypatch.setattr(
+        "edith_backend.internal.isolation.manager.win_acl.ensure_deny",
+        lambda paths: (True, ""),
+    )
+    monkeypatch.setattr(
+        "edith_backend.internal.isolation.manager.win_acl.reconcile",
+        lambda paths: (True, ""),
+    )
+
+    resolve(verify=False)
+    with pytest.raises(SandboxUnavailable) as excinfo:
+        resolve()
+    assert excinfo.value.reason == SandboxUnavailable.INIT_FAILED
+    confirm_asrt_session()
+    assert verified_backend() is None
+    with pytest.raises(SandboxUnavailable):
+        resolve()
 
 
 def test_off_disables_execution_rather_than_running_unprotected(monkeypatch, tmp_path: Path) -> None:
